@@ -1,0 +1,37 @@
+# Single Source of Truth for Python ML & ESP32-S3 Firmware
+signal:
+  fs_hz: 3200
+  win_len: 1024
+  train_stride: 512
+  eval_stride: 1024
+
+classes:
+  0: "Healthy"
+  1: "Outer_Race_OR"
+  2: "Inner_Race_IR"
+  3: "Combined_OR_IR"
+
+splits:
+  train:
+    0: ["K001", "K002", "K003"]
+    1: ["KA04", "KA15", "KA16"]
+    2: ["KI04", "KI14", "KI16"]
+    3: ["KB23"]
+  val:
+    0: ["K004"]
+    1: ["KA22"]
+    2: ["KI17"]
+    3: ["KB27"]
+  test:
+    0: ["K005", "K006"]
+    1: ["KA30"]
+    2: ["KI18", "KI21"]
+    3: ["KB24"]
+
+# True KxK Cost Matrix C[predicted_action][true_class]
+# Rows = Edge predicted class (0..3), Cols = True class (0..3)
+cost_matrix:
+  - [0.0, 50.0, 50.0, 60.0]   # Predicted Healthy (missing a fault is very expensive)
+  - [2.0,  0.0,  5.0,  5.0]   # Predicted Outer Race
+  - [2.0,  5.0,  0.0,  5.0]   # Predicted Inner Race
+  - [2.0,  5.0,  5.0,  0.0]   # Predicted Combined

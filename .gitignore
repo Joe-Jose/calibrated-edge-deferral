@@ -1,0 +1,35 @@
+# --- Datasets & Heavy Checkpoints ---
+data/raw/
+data/processed/
+*.mat
+*.npz
+*.h5
+*.pt
+*.pth
+*.onnx
+*.tflite
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# --- PlatformIO / ESP32-S3 ---
+firmware/.pio/
+firmware/.vscode/
+
+# --- Node / React Dashboard ---
+dashboard/node_modules/
+dashboard/dist/
+.env
+.env.local
+
+# --- OS / Editor ---
+.DS_Store
+Thumbs.db
+
+# --- Keep empty folder structure ---
+!**/.gitkeep
