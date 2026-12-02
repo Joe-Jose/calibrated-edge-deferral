@@ -1,15 +1,17 @@
-# Single Source of Truth for Python ML & ESP32-S3 Firmware
-signal:
-  fs_hz: 3200
-  win_len: 1024
-  train_stride: 512
-  eval_stride: 1024
+dataset:
+  raw_dir: "data/raw"
+  processed_dir: "data/processed"
+  fs_orig: 64000
+  fs_target: 3200
+  win_len: 1024        # 320 ms per window
+  train_stride: 512    # 50% overlap for training
+  eval_stride: 1024    # Non-overlapping for val & test
 
 classes:
   0: "Healthy"
-  1: "Outer_Race_OR"
-  2: "Inner_Race_IR"
-  3: "Combined_OR_IR"
+  1: "Outer_Race"
+  2: "Inner_Race"
+  3: "Combined"
 
 splits:
   train:
@@ -27,11 +29,3 @@ splits:
     1: ["KA30"]
     2: ["KI18", "KI21"]
     3: ["KB24"]
-
-# True KxK Cost Matrix C[predicted_action][true_class]
-# Rows = Edge predicted class (0..3), Cols = True class (0..3)
-cost_matrix:
-  - [0.0, 50.0, 50.0, 60.0]   # Predicted Healthy (missing a fault is very expensive)
-  - [2.0,  0.0,  5.0,  5.0]   # Predicted Outer Race
-  - [2.0,  5.0,  0.0,  5.0]   # Predicted Inner Race
-  - [2.0,  5.0,  5.0,  0.0]   # Predicted Combined
