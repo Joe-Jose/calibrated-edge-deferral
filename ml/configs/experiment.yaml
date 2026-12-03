@@ -3,29 +3,59 @@ dataset:
   processed_dir: "data/processed"
   fs_orig: 64000
   fs_target: 3200
-  win_len: 1024        # 320 ms per window
-  train_stride: 512    # 50% overlap for training
-  eval_stride: 1024    # Non-overlapping for val & test
+  step1_verified: true     # Confirmed: 3.2 kHz beat 16 kHz on SpecCNN (0.712 vs 0.663)
+  win_len: 1024            # 320 ms per window (3.125 Hz FFT resolution)
+  train_stride: 512        # 50% overlap for training
+  eval_stride: 1024        # Non-overlapping for val, test & OOD
 
 classes:
   0: "Healthy"
   1: "Outer_Race"
   2: "Inner_Race"
-  3: "Combined"
 
 splits:
   train:
     0: ["K001", "K002", "K003"]
     1: ["KA04", "KA15", "KA16"]
     2: ["KI04", "KI14", "KI16"]
-    3: ["KB23"]
   val:
     0: ["K004"]
     1: ["KA22"]
     2: ["KI17"]
-    3: ["KB27"]
   test:
     0: ["K005", "K006"]
     1: ["KA30"]
     2: ["KI18", "KI21"]
-    3: ["KB24"]
+  ood_combined: ["KB23", "KB24", "KB27"]
+
+dsp:
+  eps: 1.0e-7              # float32-safe epsilon (denominators & logs only)
+  bp_low_hz: 600.0
+  bp_high_hz: 1400.0
+  bp_order: 2              # 2nd-order Butterworth bandpass -> 2 biquad sections
+  env_lp_hz: 450.0         # Post-rectification LPF to eliminate 2f aliasing
+  env_lp_order: 2          # 1 biquad section
+  trim_samples: 64         # Discard IIR startup transient for Python/C++ parity
+  hf_band_hz: [800.0, 1400.0]
+  env_low_hz: [15.0, 140.0]
+  env_mid_hz: [140.0, 400.0]
+  env_entropy_hz: [10.0, 400.0]
+  cur_fund_search_hz: [40.0, 120.0]  # 4-pole-pair PMSM VFD supply (60 Hz @ 900 RPM, 100 Hz @ 1500 RPM)
+  cur_fund_bw_hz: 10.0
+  entropy_bands: 32        # Linear bin grouping
+  spec_bins: 128           # Compact 2x128 [Log Raw (<=1400Hz), Log Env (6.25-403Hz)] tensor
+  z_clip: 6.0              # Clip standardized features & spectra to [-6, 6] for INT8 quantization
+  ood_percentile: 99.0     # LOBO healthy D^2 percentile for tau_ood_sq
+  ood_features:            # 12 low-drift features (excludes drifting raw spectral shape stats)
+    - "vib_rms"
+    - "vib_p2p"
+    - "vib_crest"
+    - "vib_kurtosis"
+    - "vib_skewness"
+    - "env_kurtosis"
+    - "env_low_ratio"
+    - "env_mid_ratio"
+    - "env_peak_ratio"
+    - "cur_rms"
+    - "cur_crest"
+    - "cur_nonfund_ratio"
