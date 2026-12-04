@@ -95,24 +95,29 @@ def load_split(name: str, proc_dir=None, arm: str = "3k2") -> dict:
     own_dir = Path(proc).resolve() == (ROOT / ds["processed_dir"]).resolve()
     raw_dir = ROOT / ds["source_npz_dir"] if own_dir and "source_npz_dir" in ds else proc
 
+    # OOD-test rows are dropped by meta before any array is aligned or returned (variant builds never
+    # extract them; full builds hold them in features_ood_combined.npz).
+    def allowed_rows(m):
+        return ~np.isin(parse_bearings(m), OOD_TEST_BEARINGS)
+
     with np.load(proc / f"features_{name}.npz", allow_pickle=False) as feat:
         cfg_hash = str(feat["cfg_hash"])
-        S, F_raw, y, meta = feat["S"], feat["F_raw"], feat["y"], feat["meta"]
+        keep = allowed_rows(feat["meta"])
+        S, F_raw, y, meta = (feat[k][keep] for k in ("S", "F_raw", "y", "meta"))
     assert cfg_hash == want_hash, f"features_{name}.npz has cfg_hash={cfg_hash}, arm {arm} expects {want_hash}"
 
     with np.load(raw_dir / f"{name}.npz", allow_pickle=False) as raw:
         y_raw, meta_raw = raw["y"], raw["meta"]
         # features.py builds train/val features from ID rows only (y < 3)
-        id_rows = np.ones(len(y_raw), bool) if name == "ood_combined" else y_raw < 3
-        X = raw["X"][id_rows]
-    assert np.array_equal(meta_raw[id_rows], meta) and np.array_equal(y_raw[id_rows], y), (
+        rows = allowed_rows(meta_raw) & (np.ones(len(y_raw), bool) if name == "ood_combined" else y_raw < 3)
+        X = raw["X"][rows]
+    assert np.array_equal(meta_raw[rows], meta) and np.array_equal(y_raw[rows], y), (
         f"{name}.npz and features_{name}.npz rows are not aligned"
     )
 
     assert X.shape[-1] == win_len, f"{name}.npz windows are {X.shape[-1]} long, arm {arm} expects {win_len}"
     bearing = parse_bearings(meta)
-    keep = ~np.isin(bearing, OOD_TEST_BEARINGS)
-    X, S, F_raw, y, meta, bearing = (a[keep] for a in (X, S, F_raw, y, meta, bearing))
+    assert not np.isin(bearing, OOD_TEST_BEARINGS).any()
 
     spec = cfg["splits"][name]
     allowed = set(spec) if isinstance(spec, list) else {b for bs in spec.values() for b in bs}
@@ -120,6 +125,32 @@ def load_split(name: str, proc_dir=None, arm: str = "3k2") -> dict:
 
     assert_chronological(X, meta, overlap=name == "train")
     return {"X": X, "S": S, "F_raw": F_raw, "y": y, "meta": meta, "bearing": bearing}
+
+
+OOD_DEV_BEARINGS = ("KB23",)
+
+
+def load_features(name: str, proc_dir=None, arm: str = "v2") -> dict:
+    """S, F_raw, y, meta, bearing from features_{name}.npz ONLY (never a raw {split}.npz), with the same
+    whitelist, cfg_hash check and OOD-test drop as load_split. For ood_combined the bearings must be
+    exactly the OOD-dev set (KB23)."""
+    if name not in LOADABLE_SPLITS:
+        raise ValueError(f"load_features({name!r}) is forbidden; only {LOADABLE_SPLITS}. `test` is locked.")
+    proc = data_dir(arm, proc_dir)
+    with np.load(Path(proc) / f"features_{name}.npz", allow_pickle=False) as feat:
+        cfg_hash = str(feat["cfg_hash"])
+        keep = ~np.isin(parse_bearings(feat["meta"]), OOD_TEST_BEARINGS)
+        out = {k: feat[k][keep] for k in ("S", "F_raw", "y", "meta")}
+    want = expected_cfg_hash(arm, proc)
+    assert cfg_hash == want, f"features_{name}.npz has cfg_hash={cfg_hash}, arm {arm} expects {want}"
+    out["bearing"] = parse_bearings(out["meta"])
+    if name == "ood_combined":
+        assert set(out["bearing"]) == set(OOD_DEV_BEARINGS), f"OOD set must be {OOD_DEV_BEARINGS}"
+    else:
+        spec = load_cfg()["splits"][name]
+        assert set(out["bearing"]) <= {b for bs in spec.values() for b in bs}, f"Unexpected bearings in {name}"
+    file_runs(out["meta"])  # per-file contiguity
+    return out
 
 
 def frozen_folds(cfg: dict) -> list:
@@ -152,6 +183,46 @@ def assert_matches_sgkf(y: np.ndarray, bearing: np.ndarray, folds: list) -> None
 def nonoverlap_indices(meta: np.ndarray, mask: np.ndarray) -> np.ndarray:
     """Every second window of each selected file (stride 512 -> 1024). Run assert_chronological first."""
     return np.concatenate([np.arange(s, e, 2) for s, e in file_runs(meta) if mask[s]])
+
+
+def oof_bursts(meta: np.ndarray, idx: np.ndarray, k: int) -> np.ndarray:
+    """(len(idx), k) rows: the active-sensing burst of every non-overlapping window in `idx` (from
+    nonoverlap_indices). Burst = the k consecutive non-overlapping windows of the SAME file ending at the
+    window (a causal ring buffer), shifted forward only where the file has fewer than k-1 earlier windows.
+    Never crosses a file; a file with fewer than k non-overlapping windows raises. Row j of the result
+    belongs to idx[j], so outputs stay 1-to-1 with the single-window OOF set."""
+    pos = 0
+    for s, e in file_runs(meta):
+        rows = idx[(idx >= s) & (idx < e)]
+        if not len(rows):
+            continue
+        assert np.array_equal(rows, idx[pos : pos + len(rows)]), "idx is not ordered by file"
+        assert np.all(np.diff(rows) == 2) and (rows[0] - s) % 2 == 0, f"{meta[s]}: idx is not [::2] per file"
+        pos += len(rows)
+    assert pos == len(idx), "idx holds rows outside the file runs"
+    return idx[burst_slots(meta[idx], k)]
+
+
+def burst_slots(meta_seq: np.ndarray, k: int) -> np.ndarray:
+    """(n, k) positions into a sequence of consecutive non-overlapping windows (grouped by file, in time
+    order): for each window, the k windows of its own file ending at it, shifted forward near a file start."""
+    out = np.empty((len(meta_seq), k), dtype=np.int64)
+    for s, e in file_runs(meta_seq):
+        n = e - s
+        assert n >= k, f"{meta_seq[s]} has {n} non-overlapping windows < burst {k}"
+        for p in range(n):
+            q = min(max(p - k + 1, 0), n - k)
+            out[s + p] = s + q + np.arange(k)
+    return out
+
+
+def train_bursts(meta: np.ndarray, mask: np.ndarray, k: int) -> np.ndarray:
+    """(n, k) rows: every burst of k consecutive non-overlapping windows (rows r, r+2, ...) inside one
+    file of the stride-win/2 training array, over the files selected by `mask`."""
+    out = [np.arange(s, e - 2 * (k - 1))[:, None] + 2 * np.arange(k) for s, e in file_runs(meta) if mask[s]]
+    out = np.concatenate(out)
+    assert np.all(meta[out] == meta[out[:, :1]]), "burst crosses a file boundary"
+    return out
 
 
 def log_vib_rms(F_raw: np.ndarray) -> np.ndarray:

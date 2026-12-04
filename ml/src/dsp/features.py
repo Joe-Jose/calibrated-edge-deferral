@@ -686,8 +686,63 @@ def run_variant(profile: str, cfg: dict = None, splits=("train",)) -> str:
     return cfg_hash
 
 
+EXTENDABLE_SPLITS = ("val", "ood_combined")
+OOD_TEST_BEARINGS = ("KB24", "KB27")  # locked: their features are never computed by extend_variant
+
+
+def extend_variant(profile: str, splits=EXTENDABLE_SPLITS, cfg: dict = None) -> str:
+    """Adds features_{val,ood_combined}.npz to an existing variant build without changing its cfg_hash.
+
+    Variant features are per-window and fit no statistics, so the train features do not depend on these
+    splits; the cfg_hash (DSP config + train input) is recomputed and must match the manifest. Each added
+    split records the sha256 of its source npz in the manifest. OOD-test rows (KB24, KB27) are dropped
+    before extraction. Nothing about the added splits is printed except the file names.
+    """
+    cfg = cfg or load_config(profile=profile)
+    ds = cfg["dataset"]
+    proc_dir, src_dir = ds["processed_dir"], ds.get("source_npz_dir", ds["processed_dir"])
+    bad = set(splits) - set(EXTENDABLE_SPLITS)
+    assert not bad, f"extend_variant never touches {sorted(bad)}"
+    assert_not_frozen(proc_dir)
+    manifest_path = os.path.join(proc_dir, MANIFEST_NAME)
+    with open(manifest_path) as f:
+        manifest = json.load(f)
+    cfg_hash = compute_artifact_hash(cfg, src_dir, ds["hash_splits"])
+    assert cfg_hash == manifest["cfg_hash"], (
+        f"config or train input changed since the build ({cfg_hash} != {manifest['cfg_hash']}): rebuild first")
+
+    extractor = DSPFeatureExtractor(cfg)
+    extra = manifest.get("extra_splits", {})
+    for split in splits:
+        src = os.path.join(src_dir, f"{split}.npz")
+        with np.load(src, allow_pickle=False) as d:
+            bearing = np.array([str(m).split(":")[0] for m in d["meta"]])
+            rows = ~np.isin(bearing, OOD_TEST_BEARINGS)
+            if split != "ood_combined":
+                rows &= d["y"] < 3
+            X, y, meta = d["X"][rows], d["y"][rows], d["meta"][rows]
+        F_raw, S, f_dom, _, _ = extractor.extract_batch(X, progress=False)
+        assert np.all(np.isfinite(F_raw)) and np.all(np.isfinite(S)), f"NaN/Inf in {split}!"
+        out = os.path.join(proc_dir, f"features_{split}.npz")
+        np.savez_compressed(out, F_raw=F_raw, S=S, y=y, meta=meta, f_dom=f_dom,
+                            feature_names=np.array(FEATURE_NAMES), cfg_hash=cfg_hash)
+        extra[split] = {"source_sha256": file_sha256(src), "dropped_bearings": list(OOD_TEST_BEARINGS)}
+        print(f"{profile}: wrote {out}")
+    manifest["extra_splits"] = extra
+    with open(manifest_path, "w") as f:
+        json.dump(manifest, f, indent=2)
+    return cfg_hash
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Step 2 DSP features")
     ap.add_argument("--profile", choices=["wideband", *VARIANT_PROFILES], default=None)
-    prof = ap.parse_args().profile
-    run_variant(prof) if prof in VARIANT_PROFILES else run_step2(prof)
+    ap.add_argument("--extend", nargs="+", choices=EXTENDABLE_SPLITS, default=None,
+                    help="variant profiles only: add these splits to an existing build (cfg_hash unchanged)")
+    args = ap.parse_args()
+    prof = args.profile
+    if args.extend:
+        assert prof in VARIANT_PROFILES, "--extend needs a variant --profile"
+        extend_variant(prof, args.extend)
+    else:
+        run_variant(prof) if prof in VARIANT_PROFILES else run_step2(prof)

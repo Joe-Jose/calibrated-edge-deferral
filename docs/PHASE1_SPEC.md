@@ -5,6 +5,7 @@
 **Frozen inputs:** Step 1/2 `cfg_hash=cdc1e23be589` (3.2 kHz, win 1024, `S (2,128)`, 19 scalars). These are kept unchanged as the **ADXL345 cheap-sensor ablation arm**.
 **Scope:** This document only. Implementation happens in a separate session. Real runs happen on the Windows RTX 3080 PC. The Linux laptop runs synthetic smoke tests only, because `data/` isn't present there.
 **Build order:** Implementation Slice 1 (§6) comes first and runs on the existing 3.2 kHz data. Nothing at 13.333 kHz or on UORED is built until Gate G-M has been read out.
+**Progress (2026-12-04):** Slice 1 (3.2 kHz, G-M CONFIRMED, G0 FAIL), Slice 2 (13.333 kHz build, G0 PASS) and Slice 2b (V1–V3 representation variants) are done. **`V2` (13.333 kHz, CPW envelope, gain-invariant log, accelerometer only; `cfg_hash=bde0c8c792c9`) is locked as the primary Edge representation.** `V3` is the speed-aware ablation and `13k3` is the bandwidth-only control. Slice 3A (Cloud `C-W` + Gate G1) is next. All results are in §12.
 
 ---
 
@@ -113,8 +114,8 @@ The coarse 4-position pooling keeps absolute frequency location.
 ### Sensor arms
 | Arm | Emulated sensor | Rate on device | Dataset build | Status |
 |---|---|---|---|---|
-| **ADXL345 (ablation)** | ADXL345, 3200 Hz ODR | 3.2 kHz, win 1024 (320 ms) | frozen `cdc1e23be589` | exists |
-| **IIS3DWB (primary)** | IIS3DWB, 26.667 kHz ODR, ~6 kHz BW (ST datasheet) | ESP32 decimates ×2 → **13.333 kHz**, win **4096** (~307 ms), train stride 2048 | PU: `resample_poly(up=5, down=24)` from 64 kHz → new `cfg_hash` | Slice 2, after G-M |
+| **ADXL345 (ablation)** | ADXL345, 3200 Hz ODR | 3.2 kHz, win 1024 (320 ms) | frozen `cdc1e23be589` | done: G0 FAIL (§12) |
+| **IIS3DWB (primary)** | IIS3DWB, 26.667 kHz ODR, ~6 kHz BW (ST datasheet) | ESP32 decimates ×2 → **13.333 kHz**, win **4096** (~307 ms), train stride 2048 | PU: `resample_poly(up=5, down=24)` from 64 kHz → `13k3` build `331f6af89d9b`; locked Edge features **`V2` `bde0c8c792c9`** (`data/processed_v2_13k3_cpw/`) | done: G0 PASS; **V2 locked** (§12) |
 
 - **Step 2b (IIS3DWB arm DSP), constraints for its own short spec:**
   - The envelope bandpass is chosen from a **kurtogram on fold-training bearings only**; the likely band is 2–6 kHz.
@@ -134,6 +135,38 @@ The coarse 4-position pooling keeps absolute frequency location.
 | C-GRL / C-MixStyle / Gatekeeper | — | see §3 P1-E | — | invariance / deferral-awareness | conditional |
 
 **GPU STFT:** computed inside `forward()` with `torch.stft(x, n_fft, hop_length, window=<registered hann buffer>, center=True, return_complex=True)` → `log(|·|² + 1e-7)`. Settings: 3.2 kHz uses n_fft 128, hop 16 → (C, 65, 65); 13.333 kHz uses n_fft 512, hop 64 → (C, 257, 65). The DataLoader ships only raw float32 windows. Raw augmentations also run on the GPU.
+
+**C-W as implemented (Slice 3A, `ml/src/models/cloud.py`; 672K params).**
+- **Inputs:** accelerometer only, the same sensor as the V2 Edge (phase current stays in C3). Per window there are three branches, so the Cloud sees a strict superset of the Edge input:
+  - V2 `S` through a C1 trunk (1 block per stage, to stay near the C2 budget);
+  - the raw 4096-sample window through a WDCNN-style 1D-ResNet (stem k=64, stride 16; mean + max over time);
+  - a GPU log-STFT (n_fft 512, hop 64 → 257×65) through a 2D CNN [16,32,64,128].
+- **Gain invariance:**
+  - the raw window is z-scored inside `forward()`, and the STFT is taken from the z-scored window;
+  - V2 `S` is gain-invariant by construction;
+  - no log vib_rms scalar is used;
+  - a unit test asserts identical logits under ×0.05 and ×37 gain.
+- **Burst variant `CW-B5`:**
+  - Shared per-window encoder, with embeddings mean-pooled over 5 consecutive non-overlapping windows of the **same file** (1.54 s).
+  - The burst is a causal ring buffer ending at the deferred window. It is shifted forward only within the first 4 windows of a file, and it never crosses a file.
+  - Training uses all in-file bursts. Each step takes 256 // 5 = 51 bursts, so windows per step and steps per epoch match C-W.
+- **Alignment:** the OOF windows (`train_cv.oof_rows`) are shared with the Edge runs. Every Cloud OOF file stores `row_idx` and `burst_rows`, and `eval_phase1.py` asserts row-by-row equality with the Edge V2 runs before computing anything.
+- **Recipe:** `phase1.cloud_recipe` in `experiment.yaml`, as §3: AdamW 3e-4, wd 5e-4, 30 epochs, bf16 autocast, last epoch.
+- **Fair burst control:** `Edge-burst5` = V2 Edge logits averaged over the identical 5-window burst. The G1 verdict uses non-burst C-W only.
+
+**C1 / C2 as implemented (Slice 3B; same `CloudNet` class and per-model table in `cloud.py`).** These decisions were recorded before any 3.2 kHz Cloud result.
+- **Spec deviation, block count:** the S trunk is [32,64,96,128] × **1** block per stage, not × 2.
+  - × 2 gives a 365K trunk, i.e. C1 ≈ 430K and C2 ≈ 860K, which contradicts the "~250K" and "≤ ~600K" estimates in the table.
+  - × 1 gives C1 = 262,211 and C2 = 671,027 params, matching both estimates.
+  - The ladder stays one factor per step: C1 → C2 adds raw + STFT, and C2 → C-W changes only the sensor arm.
+- **C2 branches:** raw stem k=32 / s=4 on 1024 samples; STFT n_fft 128 / hop 16 → (65, 65); 4 frequency positions via adaptive average pooling (identical to C-W's pooling on 16 bins).
+- **rms scalar:** C1 and C2 take z(log vib_rms) as specified. It is z-scored on fold-training windows only, jittered ±0.2 in training, and concatenated to the fused embedding.
+- **Gain invariance:** only C2's raw and STFT branches are gain-invariant. The frozen 3.2 kHz `S` (`log1p`) and the rms scalar carry absolute level; the amplitude-agreement diagnostic is reported.
+- **G1 on the 3.2 kHz arm:**
+  - Edge comparator: E1-noRMS (the best 3.2 kHz Edge, so the gap is conservative). E1 is the secondary, matched-input comparator.
+  - Best candidate = larger mean fold ΔMF1 of C1 / C2. This choice is selection-biased; both are reported.
+  - Mean ≥ 0.08 with an inconsistent sign or a CI crossing 0 is routed as the partial band.
+  - The 3.2 kHz Edge failed G0, so a 3.2 kHz gap only decides the P-1 routing and the cheap-sensor story. It does not make 3.2 kHz the primary arm.
 
 ---
 
@@ -203,6 +236,13 @@ The coarse 4-position pooling keeps absolute frequency location.
   - Report the realized L_b(θ̂) on each held-out bearing and the deferral rate at θ̂.
   - **Label it "CRC-CV (approximate)".** The calibration bearings were scored by different fold models, so no finite-sample guarantee is claimed on PU. The guaranteed version, with dedicated calibration machines and a fixed model, runs on UORED (§10).
   - Note the coarseness: 1/(n+1) = 0.14 when n = 6, so α < 0.15 is unattainable on PU. This is a reported finding, not something to hide.
+- **CRC-CV reporting rules (P1-C, pre-registered 2026-12-04):**
+  - **Score direction, one convention:** r is an uncertainty score, higher = more uncertain (margin rule: r = −(z₍₁₎ − z₍₂₎)). Abstain iff r ≥ θ (inclusive: a tie at θ abstains). Budget thresholds θ_b = the cross-fit (1 − b)-quantile of r. This is the same set as the G-M rule `m ≤ θ_m`.
+  - θ̂ is searched over the observed calibration r values plus +∞ (abstain on none) and −∞ (abstain on all). It is the **largest** valid θ: no larger candidate satisfies the bound.
+  - **α = 0.10:** printed as `INFEASIBLE (floor 1/(n+1)=0.143 > α)`. No θ̂, abstention or realized risk is reported, and it is never turned into "abstain on everything".
+  - **α = 0.20** is always feasible (abstaining on all gives 1/7 ≤ 0.20). Flag `DEGENERATE` if pooled held-out abstention ≥ 80% or any calibration fold needs ≥ 80%; `usable` if pooled abstention ≤ 50%; otherwise `costly`. The actual abstention and realized R_b are always printed.
+  - Readout: the certifiable α*(b) = (n/(n+1))·mean_c L_c(θ_b) + 1/(n+1), for b ∈ {20, 30, 50}%.
+  - Both the cost loss and the 0/1 loss run through the same code. Per-bearing tables show R01_b and Rcost_b side by side with the error-type mix. The matrix is unchanged; only the miss-cost sweep {5, 10, 20} is reported.
 
 ### 4.5 Cost matrix (pre-registered, provisional)
 - `C[true, pred]`, with all correct predictions = 0:
@@ -228,6 +268,12 @@ The coarse 4-position pooling keeps absolute frequency location.
     - the shift in fitted T;
     - **the per-bearing coverage and realized-risk violation when FP32-calibrated thresholds (CP q̂, CRC θ̂) are applied to INT8 logits.**
   - Step 4 calibrates on **INT8 logits**. Quantization can improve or degrade calibration depending on over- or under-confidence, and it can move calibration and OOD in opposite directions (Bouguerra et al. 2026; Kuang & Wong 2023).
+- **Amendment (2026-12-04).** The INT8 PTQ-sim (P1-C) target changes from E1 (3.2 kHz) to the **locked V2 Edge, E1-noRMS on 13.333 kHz CPW `S`** (`cfg_hash=bde0c8c792c9`, `runs/v2/`).
+  - **Reason:** Slice 2b locked V2 as the deployed Edge, and the 3.2 kHz arm failed G0. E1-noRMS has no scalar input, so the input tensor quantized is `S` only.
+  - **Activation ranges:** per-tensor min/max over all fold-training windows (no augmentation), recorded before any INT8 result is seen.
+  - **Ties:** INT8 logits are coarse, so ties in r are resolved by the inclusive rule of §4.4: r(x) ≥ θ abstains, with r = −margin for the margin rule.
+  - **Unchanged:** everything else above (per-channel symmetric weights, per-tensor asymmetric activations, INT32 bias, BN folded, and the reported quantities).
+  - **Simulation scope:** fake-quant in PyTorch float on CPU, at the TFLM requantization points: input, conv+BN+ReLU output, AvgPool output, flatten, Linear output (INT8 logits). MaxPool shares its input scale. This is a simulation, not TFLite parity; parity comes with the Step 4 export.
 - **Val sanity readout (once):** MF1 (window and bearing level), per-bearing recall, CRR@20%, val-ID vs KB23 AUROC.
 
 ---
@@ -289,7 +335,34 @@ Each gate also requires its bearing-bootstrap 95% CI to be reported. Where state
 | **G0 Edge viable** | E1 or E1-noRMS pooled OOF MF1 ≥ 0.60 and seed-mean worst-class recall ≥ 0.35; report the CI | continue | rework the Edge before Cloud conclusions |
 | **G1 Gap** | Best non-burst Cloud: mean ΔMF1 over the **3 folds** ≥ **+0.08**, Δ > 0 in **3/3 folds**, **and** bearing-bootstrap CI lower bound > 0 | Go | 0.04–0.08 → P1-D/P1-E, then re-test; < 0.04 on both arms → P-1 |
 | **G2 Deferral value** | hybrid MF1@20% ≥ E1 + 0.04 (CI lower bound > 0); CRR@20% ≥ 0.50; HR@20% ≤ 0.10; pooled Edge error-AUROC ≥ 0.70; margin rule ≥ entropy rule | Go to Step 3.3 (Gatekeeper/KD/QAT) | P-2 |
+| **G2-A Abstention value (P-1; replaces G2, 2026-12-04)** | see "G2-A" below | Success → UORED guarantee; Partial → UORED decisive | Failure / Not met → P-2, tested once |
 | **G3 OOD (soft)** | best Edge score KB23 AUROC ≥ 0.75 and Silent Miss Rate ≤ 5%, with CIs | OOD gate stays in scope | AUROC < 0.65 → report as a negative result; safety rests on Silent Miss Rate, the cost matrix and UORED open-set |
+
+**G2-A (pre-registered 2026-12-04; replaces G2 under P-1, where no Cloud answers the deferred window).**
+- An abstained window goes to inspection with loss 0; inspection cost is the budget b. Selective risk R(b) = loss averaged over **all** windows (abstained = 0). Random baseline R_rand(b) = (1 − b)·R(0); its CI includes one Monte Carlo random-abstention draw per bootstrap resample.
+- Score and thresholds as in §4.4 (higher r = more uncertain; abstain iff r ≥ θ; cross-fit from folds ≠ k, same seed). Margin rule unless stated; bearing-bootstrap CIs (stratified by class, 2000 resamples, seeds averaged inside each resample).
+- **Conditions:**
+  - **A:** pooled error-detection AUROC of r ≥ 0.70.
+  - **B:** Δ20 = R_rand − R_rule at b = 20% (0/1, pooled) ≥ 0.05, **and** CI lower bound > 0.
+  - **C:** AURC(rule) ≤ AURC(entropy).
+  - **D:** CRC-CV at α = 0.20 (cost loss) is `usable` (not DEGENERATE, pooled abstention ≤ 50%) and realized held-out R_b ≤ 0.20 on ≥ 7/9 bearings.
+  - **F (failure trigger):** pooled AUROC < 0.60, or the Δ20 CI lower bound ≤ 0.
+- **Outcomes** (exhaustive, mutually exclusive, evaluated top to bottom; no threshold relaxed):
+
+| Outcome | Condition | Route |
+|---|---|---|
+| Failure | F | P-2 |
+| Success | ¬F ∧ A ∧ B ∧ C ∧ D | P-1 thesis; UORED guarantee |
+| Partial | ¬F ∧ A ∧ B ∧ C ∧ ¬D | "Routing works on average; a machine-level guarantee on 9 PU machines is too costly"; UORED decisive |
+| Not met | ¬F ∧ ¬(A ∧ B ∧ C) | P-2 directly (as for a failed G2); no Gatekeeper step |
+
+- **P-2 score, fixed before any OOD/KB23 result:** r_P2 = min over classes of the class-conditional Mahalanobis distance² of the penultimate features (256-d), with a tied Ledoit-Wolf covariance fit on fold-training windows only. It is the only §4.6 score that is not a function of the softmax. KB23 results never choose or change it.
+- **Terminal rule:** P-2 is tested **once** (G2-A re-evaluated with r = r_P2, same conditions and table), and only if the primary outcome is Failure or Not met. If it is not Success or Partial, a negative result is written in §12 and the work stops. No further scores, thresholds or levers without the user's approval.
+- **Already known before this pre-registration (B is not blind):**
+  - `runs/slice3_cw/gate_g1_deferral.csv` (exact-count margin ranking, b = 0.20): Edge accuracy 0.6893, deferral precision 0.5173, so Δ20 = 0.20·(0.5173 − 0.3107) = **0.0413**; per seed from `runs/v2/` 0.0387 / 0.0399 / 0.0453. This is below 0.05, which is kept. **B was expected to fail, and the likely outcome (Not met or Failure) was known before running.** At b = 10 / 30%: Δ ≈ 0.022 / 0.054.
+  - `runs/v2/gate_gm_E1-noRMS.csv`: per-bearing error-AUROC (K001 0.890, K002 0.938, KA04 0.983, KI04 0.414, KI14 0.521, KI16 0.413; others NA), per-bearing 0/1 R_b at 20% (KA15 0.856, KI16 0.459, KI04 0.298, KI14 0.213, others ≤ 0.035), abstention rates, LAC α = 0.10 coverage (KA15 0.000, KI14 0.865). The per-bearing prediction mix (KA15 90.5% IR / 9.5% H; KI14 33.5% H; KI04 10.3% H) was read during planning.
+  - Not visible before running: pooled error-AUROC, AURC (C), CRC (D), cost-weighted R_b, calibration, OOD and PTQ numbers.
+- **Pre-stated expectations:** KA15 and KI04/KI16 exceed any window-calibrated target; window-level LAC under-covers KA15; cost-weighted CRC under-prioritizes KA15 (90.5% of its windows are OR→IR at normalized cost 0.2, so Rcost ≈ 0.28 while R01 ≈ 1.00).
 
 **Pivots**
 - **P-1:** gap < 0.04 on both sensor arms. Reframe as calibrated selective prediction with machine-level risk control, with the Cloud as a KD teacher. The CRC thesis survives with "defer = abstain / request inspection".
@@ -303,10 +376,11 @@ Each gate also requires its bearing-bootstrap 95% CI to be reported. Where state
 - `ml/src/models/cloud.py`: C1, C2, C-W (+ burst), C3, class-conditional GRL head.
 - `ml/src/models/train_cv.py` (`--model --fold --seed [--arm] [--smoke]`).
 - `ml/src/models/eval_machine_shift.py` (G-M, per-bearing risk, split-CP, CRC-CV).
-- `ml/src/models/eval_phase1.py` (gap, deferral curves, CRR/HR, OOD-dev, PTQ-sim, bootstrap CIs, gate table).
+- `ml/src/models/eval_phase1.py` (gap, deferral curves, CRR/HR, OOD-dev, PTQ-sim, bootstrap CIs, gate table). Slice 3A implements the G1 part: Edge V2 vs C-W / C-W-B5 / burst controls, plus Edge-margin deferral at 10/20/30%. Outputs go to `runs/slice3_cw/gate_g1*.csv`.
+- `ml/tests/test_cloud.py`: Edge↔Cloud OOF alignment, in-file bursts, test/OOD-test guards, Cloud gain invariance.
 - Slice 2 only:
   - `ml/src/data/build_paderborn.py` (list-split fix, `--fs-target`);
-  - `ml/src/dsp/features.py` (OOD-hash fix);
+  - `ml/src/dsp/features.py` (OOD-hash fix; `--profile v2 --extend val ood_combined` adds V2 val/OOD-dev features with the cfg_hash unchanged; KB24/KB27 rows are never extracted);
   - Step 2b DSP for the IIS3DWB arm (fresh `cfg_hash`; the frozen 3.2 kHz artifacts are never overwritten).
 - `ml/tests/test_edge_ops.py`: allow-list, < 30K params, forward shapes, test guard.
 
@@ -392,3 +466,199 @@ Status column: **V** = verified this session from the paper text; **A** = abstra
 | FAR-Net, arXiv 2502.00545 | Fourier augmentation + metric learning for unseen conditions | Supports frequency-domain augmentation | U |
 | arXiv 2602.01459 | Reported as "calibration and OOD can move oppositely after quantization" | **Unverified.** Use Bouguerra et al. instead until it has been read. | U |
 | ~~arXiv 2604.26857~~ | Not a calibration-under-INT8 study. It is YOLOv8 knowledge distillation for automotive pedestrian detection (TensorRT PTQ). | **Do not cite** for INT8 calibration. | V |
+
+---
+
+## 12. Results log (OOF; 3 bearing-disjoint folds × 3 seeds; quoted from `runs/`)
+
+MF1 = pooled window Macro-F1, mean ± std over seeds. "ens" = seed-mean logits, with a bearing-bootstrap 95% CI (§4.1). "worst" = pooled worst-class recall (seed mean). Fold order: f0 {K001, KA04, KI16}, f1 {K002, KA16, KI04}, f2 {K003, KA15, KI14}.
+
+### Slice 1: 3.2 kHz ADXL345 arm (frozen `cdc1e23be589`, `runs/slice1/`)
+| Model | MF1 | worst | fold MF1 f0/f1/f2 | ens [95% CI] |
+|---|---|---|---|---|
+| E1 | 0.531 ± 0.014 | 0.302 | 0.840 / 0.334 / 0.291 | 0.528 [0.295, 0.728] |
+| E1-noRMS | 0.551 ± 0.014 | 0.341 | 0.900 / 0.329 / 0.282 | 0.552 [0.287, 0.786] |
+| E0 (reference) | 0.570 ± 0.024 | 0.386 | 0.961 / 0.310 / 0.281 | 0.577 [0.286, 0.841] |
+
+- **G-M: CONFIRMED. G0: FAIL.**
+- Per-bearing accuracy (E1-noRMS): K002 0.24 (Healthy → fault false alarms), KA15 0.00, KI04 0.10, KI14 0.20.
+
+### Slice 2 / 2b: 13.333 kHz IIS3DWB arm (E1-noRMS; `runs/slice2_13k3/`, `runs/v1..v3/`)
+| Build | cfg_hash | MF1 | worst | fold MF1 f0/f1/f2 | ens [95% CI] | G0 | G-M |
+|---|---|---|---|---|---|---|---|
+| `13k3`: kurtogram band [500, 1500] Hz (bandwidth-only control) | `331f6af89d9b` | 0.657 ± 0.019 | 0.461 | 0.715 / 0.652 / 0.464 | 0.669 [0.422, 0.837] | meets | CONFIRMED |
+| `V1`: 3.2 kHz + gain-invariant log only | `ea58f362469e` | 0.491 ± 0.019 | 0.197 | 0.768 / 0.300 / 0.275 | 0.489 [0.266, 0.680] | below | CONFIRMED |
+| **`V2`: 13.333 kHz, CPW envelope, gain-invariant log (LOCKED)** | **`bde0c8c792c9`** | **0.679 ± 0.026** | **0.450** | 0.734 / 0.725 / 0.447 | 0.684 [0.431, 0.840] | meets | CONFIRMED |
+| `V3`: V2 + shaft-order envelope axis (needs VFD RPM) | `92e4640166dc` | 0.687 ± 0.016 | 0.516 | 0.735 / 0.707 / 0.484 | 0.702 [0.452, 0.869] | meets | CONFIRMED |
+
+Per-bearing window accuracy:
+| Build | K001 | K002 | K003 | KA04 | KA15 | KA16 | KI04 | KI14 | KI16 |
+|---|---|---|---|---|---|---|---|---|---|
+| 3.2k E1-noRMS | 0.999 | 0.238 | 0.992 | 0.999 | 0.000 | 0.834 | 0.100 | 0.203 | 0.745 |
+| `13k3` | 0.897 | 0.802 | 1.000 | 1.000 | 0.000 | 0.926 | 0.360 | 0.732 | 0.328 |
+| **`V2`** | 0.905 | **0.945** | 1.000 | 1.000 | 0.000 | 0.997 | 0.371 | 0.685 | 0.374 |
+| `V3` | 0.986 | 0.797 | 1.000 | 0.994 | 0.000 | 0.918 | 0.366 | 0.785 | 0.378 |
+
+**Decision (2026-12-04): lock `V2` as the primary Edge representation.**
+- It is accelerometer-only and needs no RPM input.
+- There is no kurtogram leak. The `13k3` band was selected on all 9 training bearings, i.e. including each fold's held-out bearings; the fold-0 diagnostic would have picked [4250, 5250] Hz.
+- It has the cleanest Healthy recall (K002 0.945).
+- `V3` is within seed noise (+0.008 MF1) and is kept as the speed-aware ablation. `13k3` is kept as the bandwidth-only control. `V1` is rejected.
+- **Selection among V1–V3 was made on OOF and is logged as selection-biased in `runs/hp_ledger.csv`.**
+- **Persistent Edge blind spots on every arm:**
+  - KA15 is at 0.000: fold 2 Outer recall is 0, which is the whole fold-2 deficit.
+  - KI04 and KI16 are at about 0.37 (Inner recall).
+- **Shortcut diagnostics (V2):** amplitude-only LogReg MF1 0.222, with 0.466 agreement.
+- V2 val/OOD-dev features (`features_{val,ood_combined}.npz`) were added for later readouts without changing the cfg_hash. Nothing in them has been read.
+
+### Slice 3A: Cloud `C-W` + Gate G1 (`runs/slice3_cw/`, `runs/eval_slice3_g1.log`)
+- **Alignment:** Edge V2 and Cloud match row by row on 9369 OOF windows (fold sizes 3126 / 3122 / 3121), asserted for 2 Cloud models × 9 runs.
+- **Burst windows:** CW-B5's saved `burst_rows` equal the causal in-file rule used for the burst controls.
+
+| Arm | f0 | f1 | f2 | MF1 | ens [95% CI] | bearing MF1 [CI] | worst |
+|---|---|---|---|---|---|---|---|
+| Edge V2 (E1-noRMS) | 0.734 | 0.725 | 0.447 | 0.679 ± 0.026 | 0.684 [0.431, 0.840] | 0.657 [0.429, 0.886] | 0.450 |
+| **C-W** (single window) | 0.821 | 0.539 | 0.474 | 0.665 ± 0.017 | 0.664 [0.414, 0.854] | 0.778 [0.500, 1.000] | 0.513 |
+| Edge-burst5 (logit avg, control) | 0.740 | 0.677 | 0.472 | 0.683 ± 0.017 | 0.680 [0.443, 0.859] | 0.657 [0.429, 0.886] | 0.423 |
+| C-W burst5 logit avg (C4) | 0.866 | 0.462 | 0.475 | 0.663 ± 0.018 | 0.665 [0.404, 0.867] | 0.778 [0.500, 1.000] | 0.482 |
+| C-W-B5 (trained burst) | 0.879 | 0.674 | 0.468 | 0.724 ± 0.023 | 0.731 [0.446, 0.903] | 0.778 [0.500, 1.000] | 0.592 |
+
+Per-bearing accuracy (mean over seeds):
+| Arm | K001 | K002 | K003 | KA04 | KA15 | KA16 | KI04 | KI14 | KI16 |
+|---|---|---|---|---|---|---|---|---|---|
+| Edge V2 | 0.912 | 0.954 | 1.000 | 0.997 | 0.000 | 0.993 | 0.327 | 0.665 | 0.358 |
+| C-W | 0.892 | 0.571 | 1.000 | 0.997 | 0.000 | 1.000 | 0.188 | 0.757 | 0.593 |
+| C-W-B5 | 0.899 | 0.868 | 1.000 | 0.997 | 0.000 | 1.000 | 0.304 | 0.750 | 0.746 |
+
+**Gate G1: NO-GO.**
+- C-W − Edge V2, fold ΔMF1: +0.087 / −0.185 / +0.027. Mean −0.024. Paired bearing-bootstrap 95% CI [−0.119, +0.067]. None of the 3 criteria is met.
+- Under the §7 routing, this is the < 0.04 band on the 13.333 kHz arm, which makes it a P-1 candidate. P-1 formally needs < 0.04 on both arms, and the 3.2 kHz C1/C2 have not been run.
+- Secondary result, not eligible for G1 because it is a burst model: C-W-B5 − Edge-burst5 = +0.140 / −0.003 / −0.004, mean +0.044, CI [−0.015, +0.128].
+
+Edge-margin deferral (pooled OOF windows, mean over seeds; Edge accuracy alone 0.689):
+| Cloud on deferral | hybrid acc @10 / 20 / 30% | hybrid MF1 @20% | CRR@20% | HR@20% | oracle acc (budget ≥ 20%) |
+|---|---|---|---|---|---|
+| C-W | 0.690 / 0.689 / 0.683 | 0.682 | 0.345 | 0.369 | 0.752 |
+| C-W-B5 | 0.702 / 0.712 / 0.718 | 0.703 | 0.457 | 0.253 | 0.782 |
+
+Deferral precision P(Edge wrong | deferred) at 20% is 0.517.
+
+**Diagnosis:**
+1. **KA15 = 0.000 for every Edge and Cloud arm.** Fold 2's Outer recall is 0 everywhere. This is a shared blind spot that neither bandwidth nor capacity fixes.
+2. **Single-window C-W trades bearings instead of adding information:**
+   - gains: KI16 +0.24, KI14 +0.09;
+   - losses: K002 Healthy 0.954 → 0.571 (the Healthy false alarms that V2's CPW had removed come back through the raw/STFT branches) and KI04 0.327 → 0.188.
+3. **Memorization:**
+   - train accuracy is 1.000 in every run, with a train-OOF gap of 0.10–0.42;
+   - the within-class bearing-ID probe on penultimate features is 0.96–0.98 (C-W) and 0.97–1.00 (C-W-B5).
+   - This is consistent with 6 training bearings per fold being the binding limit (§1 Q2).
+4. **No amplitude shortcut:** the gain is removed by construction, and agreement with the amplitude-only baseline is 0.29–0.58, comparable to the Edge's 0.42–0.54.
+5. **The burst is where the Cloud adds value:**
+   - the trained-burst C-W-B5 is the best arm (KI16 0.746, K002 0.868);
+   - it is the only Cloud that lifts the hybrid: +0.023 accuracy at 20%, HR 0.25;
+   - its oracle ceiling is just 0.782, i.e. only about 9% of windows are Edge-wrong and Cloud-right.
+- **Note:** CW-B5's seed variance on fold 1 is large (MF1 0.688 / 0.792 / 0.542).
+
+### Slice 3B: Cloud C1 / C2 on the frozen 3.2 kHz arm + Gate G1 (`runs/slice3_3k2/`, `runs/eval_slice3_3k2_g1.log`)
+- **Alignment:** row by row with the existing Slice 1 Edge runs (E1-noRMS and E1) on 8656 OOF windows (fold sizes 2889 / 2884 / 2883).
+- **13k check:** the 13.333 kHz G1 readout re-run after the refactor (`runs/eval_slice3_g1_recheck.log`) is unchanged. A saved CW checkpoint re-inferred through the refactored model gives max |Δlogit| = 0.0.
+
+| Arm | f0 | f1 | f2 | MF1 | ens [95% CI] | worst | amp agree | bearing probe |
+|---|---|---|---|---|---|---|---|---|
+| Edge 3.2k E1-noRMS (comparator) | 0.900 | 0.329 | 0.283 | 0.551 ± 0.014 | 0.552 [0.287, 0.786] | 0.341 | n/a | n/a |
+| Edge 3.2k E1 (matched input) | 0.840 | 0.334 | 0.291 | 0.531 ± 0.014 | 0.528 [0.295, 0.728] | 0.302 | n/a | n/a |
+| C1 (262K) | 0.827 | 0.345 | 0.272 | 0.529 ± 0.041 | 0.520 [0.281, 0.728] | 0.282 | 0.722 | 0.970 |
+| C2 (671K) | 0.944 | 0.310 | 0.235 | 0.552 ± 0.036 | 0.566 [0.263, 0.855] | 0.326 | 0.712 | 0.971 |
+| Edge-burst5 (control) | 0.956 | 0.277 | 0.281 | 0.557 ± 0.013 | 0.568 [0.282, 0.827] | 0.363 | – | – |
+| C2 burst5 logit avg (C4) | 0.963 | 0.305 | 0.227 | 0.558 ± 0.033 | 0.571 [0.251, 0.877] | 0.327 | – | – |
+
+Per-bearing accuracy:
+| Arm | K001 | K002 | K003 | KA04 | KA15 | KA16 | KI04 | KI14 | KI16 |
+|---|---|---|---|---|---|---|---|---|---|
+| Edge 3.2k E1-noRMS | 0.999 | 0.233 | 0.992 | 0.999 | 0.000 | 0.833 | 0.098 | 0.210 | 0.711 |
+| C1 | 0.998 | 0.227 | 0.999 | 0.996 | 0.002 | 0.876 | 0.120 | 0.173 | 0.551 |
+| C2 | 1.000 | 0.225 | 1.000 | 0.998 | 0.000 | 0.911 | 0.040 | 0.091 | 0.841 |
+
+All four bearing-level MF1 values are 0.548 [0.179, 0.886].
+
+**Gate G1 (3.2 kHz): NO-GO.**
+- C1 − E1-noRMS: −0.072 / +0.016 / −0.010, mean −0.022, CI [−0.065, +0.001].
+- C2 − E1-noRMS (best, selection-biased): +0.045 / −0.020 / −0.048, mean −0.008, CI [−0.057, +0.068]. None of the 3 criteria is met.
+- Matched input, C2 − E1: mean +0.008, CI [−0.065, +0.125].
+- Fair burst gap, C2-C4 − Edge-burst5: mean −0.007.
+- **Cross-arm, unpaired:** the best 3.2k Cloud (C2, 0.552) is well below the 13.333 kHz V2 Edge (0.679).
+- **Deferral (Edge accuracy 0.564):** hybrid accuracy with C2 @10/20/30% is 0.565 / 0.567 / 0.568. CRR@20% 0.193, HR@20% 0.386, oracle 0.602.
+
+**P-1 condition: MET.** The gap is < 0.04 on both arms: 13.333 kHz mean −0.024, 3.2 kHz mean −0.008. Per the pre-registered decision table (Slice 3B plan, row 1), the next phase is **P-1**: calibrated selective prediction with machine-level risk control (defer = abstain / request inspection) on V2 Edge logits, starting with P1-C (split-CP, CRC-CV, per-bearing risk, INT8 PTQ-sim, KB23 OOD).
+
+**Diagnosis:**
+1. Capacity (C1) and representation (C2) give **no consistent fold-level gain**: every G1 criterion fails on both arms. Some shared failures persist for Edge and Cloud: KA15 0.00 everywhere; K002 ≈ 0.23 and KI04 ≤ 0.12 on the 3.2 kHz arm.
+2. The 3.2 kHz Clouds lean on amplitude: agreement with the amplitude-only LogReg is 0.71–0.72 (13.333 kHz CW: 0.45). The frozen `log1p` S and the rms scalar both carry level.
+3. Bearing-ID probes are 0.97 and training accuracy is 1.000 everywhere: memorization of 6 training bearings per fold is the binding limit on both arms.
+4. Larger models **did** move individual held-out bearings, in both directions. The gains on some bearings were offset by losses on others, often in a different fold (e.g. C-W: KI16 is fold 0, K002 and KI04 are fold 1):
+   - C-W vs V2 Edge: KI16 +0.235, KI14 +0.092; K002 −0.383, KI04 −0.139.
+   - CW-B5: KI16 +0.388, KI14 +0.085; K002 −0.086, KI04 −0.023.
+   - 3.2k C2 vs E1-noRMS: KI16 +0.130, KA16 +0.078; KI04 −0.058, KI14 −0.119.
+
+   The sensor/DSP change on the Edge (3.2k → V2) gave the largest net gain (pooled MF1 +0.128; K002 +0.721, KI14 +0.455, KI04 +0.229, KA16 +0.160). It was not free either: KI16 fell from 0.711 to 0.358. (Per-bearing seed means from `runs/eval_slice3_g1.log` and the table above.)
+
+**KD teacher (P-1):** dropped as a headline component.
+- C-W, C1 and C2 are not better than their students.
+- In-fold teacher outputs are memorized (training accuracy 1.000), so soft labels would carry almost nothing.
+- At most, one pre-registered burst-KD feasibility check (CW-B5 → V2 E1-noRMS, nested cross-fitted soft labels), adopted only if ΔMF1 ≥ +0.02 and worst-class recall does not drop.
+
+### P1-C: abstain-and-inspect on the locked V2 Edge + Gate G2-A (`runs/p1c/`, `runs/eval_p1c.log`)
+- **Setup:** E1-noRMS V2 OOF logits from `runs/v2/` (9 runs, cfg `bde0c8c792c9`), fold sizes 3126 / 3122 / 3121; KB23 1042 windows (OOD-dev only). CPU re-inference of the checkpoints vs saved GPU logits: max |Δ| 6.84e-03, argmax agreement ≥ 0.99968. Pre-registration: §4.4 CRC rules, §4.6 amendment, §7 G2-A (all dated 2026-12-04, written before this run). No training; test, `features_test`, KB24 and KB27 never opened.
+
+Per held-out bearing (median over seeds; margin rule; b = 20%):
+| Bearing | R01 b=0 | Rcost b=0 | R01 @20 | Rcost @20 | abst | miss | FA | OR↔IR | err-AUROC | LAC cov 0.05/0.10/0.20 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| K001 | 0.095 | 0.010 | 0.035 | 0.003 | 0.153 | 0 | 0.095 | 0 | 0.890 | 1.000/1.000/0.993 |
+| K002 | 0.055 | 0.005 | 0.004 | 0.000 | 0.164 | 0 | 0.055 | 0 | 0.938 | 1.000/1.000/1.000 |
+| K003 | 0 | 0 | 0 | 0 | 0.000 | 0 | 0 | 0 | NA | 1/1/1 |
+| KA04 | 0 | 0 | 0 | 0 | 0.025 | 0 | 0 | 0 | 0.983 | 1/1/1 |
+| KA15 | 1.000 | 0.259 | 0.856 | 0.197 | 0.144 | 0.074 | 0 | 0.926 | NA | 0.018/0.000/0.000 |
+| KA16 | 0.003 | 0.001 | 0 | 0 | 0.037 | 0 | 0 | 0.003 | 0.940 | 1/1/1 |
+| KI04 | 0.629 | 0.227 | 0.298 | 0.111 | 0.569 | 0.092 | 0 | 0.502 | 0.414 | 0.997/0.992/0.866 |
+| KI14 | 0.315 | 0.315 | 0.212 | 0.212 | 0.340 | 0.315 | 0 | 0 | 0.521 | 0.953/0.865/0.726 |
+| KI16 | 0.626 | 0.125 | 0.459 | 0.092 | 0.359 | 0 | 0 | 0.626 | 0.413 | 0.989/0.967/0.793 |
+
+Pooled risk curves (selective 0/1 risk, abstained = 0; mean over seeds):
+| Rule | 10% | 20% | 30% | 50% | AURC | error-AUROC |
+|---|---|---|---|---|---|---|
+| margin | 0.2563 | 0.2070 | 0.1634 | 0.0879 | 0.1567 | 0.7235 |
+| entropy | 0.2595 | 0.2084 | 0.1660 | 0.0898 | 0.1589 | 0.7176 |
+| TS-cost | 0.2657 | 0.2540 | 0.2493 | 0.1593 | 0.2795 | 0.5065 |
+| random | 0.2796 | 0.2486 | 0.2175 | 0.1554 | – | – |
+| P-2 Mahalanobis | 0.3033 | 0.2833 | 0.2552 | 0.1935 | 0.3990 | 0.3519 |
+
+R(0) = 0.3107 (0/1), 0.1079 (cost). TS-cost under-abstains at 30–50% (realized 0.264 / 0.469), consistent with ties in its r (not investigated).
+
+**CRC-CV (approximate, n = 6), margin rule:**
+- α = 0.10: INFEASIBLE (floor 1/(n+1) = 0.143 > α), both losses.
+- α = 0.20, cost loss: held-out abstention 0.1802, calibration abstention per fold [0.2758, 0.2357, 0.0], R_b ≤ α on 7/9, `usable`. Violations: **KA15 0.259, KI14 0.315** (both fold 2; calibrating on folds 0+1 needs no abstention, so θ̂ = +∞ for fold 2). α*(b): 0.1984 / 0.1846 / 0.1625 at b = 20 / 30 / 50%.
+- α = 0.20, 0/1 loss: held-out abstention 0.5452, 8/9, `costly` (KA15 0.618). α*(b): 0.3202 / 0.2824 / 0.2145.
+- Miss-cost sweep (cost CRC, α = 0.20): abstention 0.3391 / 0.1802 / 0.1078 and 7 / 7 / 8 bearings at miss cost 5 / 10 / 20.
+
+**Gate G2-A (margin rule): Not met → P-2.**
+- A: pooled error-AUROC 0.7235 CI [0.6023, 0.8458] ≥ 0.70: **pass**.
+- B: Δ20 = +0.0416 CI [+0.0215, +0.0638] (realized abstention 0.2029): CI > 0 but **< 0.05: fail**. As recorded in §7 before running (≈ 0.041), it was expected to fail.
+- C: AURC 0.1567 ≤ entropy 0.1589: pass (diff −0.0022 CI [−0.0046, +0.0001]).
+- D: cost CRC α = 0.20 `usable` (0.1802), 7/9 bearings: pass.
+- F: false.
+
+**P-2 re-test (fixed score, run once): Failure.** A: AUROC 0.3519 CI [0.2375, 0.5189]; B: Δ20 −0.0348 CI [−0.0757, +0.0030]; C: AURC 0.3990 vs 0.1589; D: pass (0.2834, 7/9); F: true. The feature-space distance is anti-informative about Edge errors (it abstains on K001 0.759 and K003 0.570, which the Edge gets right, and on KA15 0.022 and KI04 0.004, which it gets wrong).
+
+**Terminal rule fired: negative result. Work stops here; no further scores, thresholds or levers without approval.**
+
+**Calibration (pooled OOF):** cross-fit T = 4.98 / 5.07 / 2.37 (the Edge is strongly over-confident). ECE 0.2247 → 0.1147, NLL 1.4693 → 0.9106, Brier 0.5224 → 0.4777.
+
+**KB23 OOD (mean over 9 runs; τ = ID 95% quantile from folds ≠ k):** predictions H/OR/IR 0.000 / 0.467 / 0.533, Silent Miss Rate @20% 0.0000. AUROC / FPR@95TPR: MSP 0.6661 / 0.9146, entropy 0.6568 / 0.9652, energy 0.5818 / 0.9696, a(x) = p_OR·p_IR 0.8193 / 0.7827, Mahalanobis 0.4115 / 0.9994. G3 point criteria are met by a(x) (AUROC 0.8193, 9-run range [0.6954, 0.9825]; SMR 0). This is **not** a G3 pass: a(x) is selected on KB23 itself, and the required CI is not computable with one OOD bearing. SMR = 0 only because the Edge never predicts H on KB23.
+
+**INT8 PTQ-sim (amended §4.6):** argmax agreement 0.9935; MF1 0.6785 → 0.6758 (Δ −0.0027); ECE(T=1) Δ +0.0014; T shift ≤ 0.005; KB23 AUROC Δ ≤ 0.0009 for every score. FP32-calibrated thresholds on INT8 logits: LAC α = 0.10 under-covered bearings 2/9 → 2/9; cost CRC α = 0.20 violations 2/9 → 2/9 (KI14 0.315 → 0.330). Quantization is not the binding issue.
+
+**Reading:**
+1. Margin abstention beats random (CI > 0) and passes A, C and D, but only by +0.042 at 20%, below the pre-registered +0.05. Without B, the outcome would have been Success; the threshold is not relaxed.
+2. The CRC-CV pass on D is fragile: it hinges on fold 2 needing no abstention, which leaves KA15 and KI14 unprotected. This is the machine-level failure G-M predicted.
+3. The cost matrix ranks KA15's OR→IR errors as cheap (Rcost 0.259 vs R01 1.000), so cost-weighted CRC never abstains on KA15 (abstention 0.000).
+4. The non-softmax P-2 score is worse than random. On this Edge, distance in the penultimate space tracks bearing identity (memorized training bearings), not correctness.

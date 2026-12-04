@@ -142,6 +142,53 @@ phase1:
     freq_scale_jitter: 0.03
     noise_std: 0.1
     log_rms_jitter: 0.2
+  cloud_recipe:                # Cloud models (sec 3): fixed schedule, last-epoch checkpoint, bf16 autocast
+    epochs: 30
+    warmup_epochs: 2
+    batch_size: 256            # windows per step; a burst-k model takes 256 // k bursts per step
+    lr: 3.0e-4
+    weight_decay: 5.0e-4
+    dropout: 0.3
+  cloud_augment:               # train batches only; S of the Cloud uses `augment` above
+    polarity_p: 0.5
+    snr_db: [15.0, 35.0]
+  gate_g1:                     # pre-registered (sec 7); the verdict uses the best NON-burst Cloud
+    arms:                      # per sensor arm: Edge comparator, Cloud models, G1-eligible candidates
+      v2:                      # locked primary Edge representation (Slice 2b)
+        edge_model: E1-noRMS
+        clouds: [CW, CW-B5]
+        candidates: [CW]
+      3k2:                     # frozen ADXL345 arm (Slice 3B, completes the P-1 condition)
+        edge_model: E1-noRMS   # best 3.2k Edge (conservative gap); E1 = matched-input secondary
+        secondary_edges: [E1]
+        clouds: [C1, C2]
+        candidates: [C1, C2]   # best = larger mean fold dMF1 (selection-biased, both reported)
+    min_delta: 0.08            # mean fold dMF1 for Go
+    partial_delta: 0.04        # 0.04-0.08 -> P1-D / P1-E, then re-test
+    budgets: [0.10, 0.20, 0.30]
+    burst: 5                   # active-sensing burst (5 x 4096 at 13.333 kHz = 1.54 s)
+  p1c:                         # pre-registered 2026-12-04 (P-1 abstain-and-inspect on the locked V2 Edge)
+    edge_arm: v2
+    edge_model: E1-noRMS
+    budgets: [0.0, 0.05, 0.10, 0.20, 0.30, 0.50, 1.0]
+    lac_alphas: [0.05, 0.10, 0.20]
+    crc_alphas: [0.10, 0.20]
+    alpha_star_budgets: [0.20, 0.30, 0.50]
+    miss_costs: [5, 10, 20]    # sensitivity sweep only; the matrix in cost_matrix is unchanged
+    degenerate_abstain: 0.80
+    usable_abstain: 0.50
+    ece_bins: 15
+    ood_id_tpr: 0.95
+    n_boot: 2000
+    g2a:                       # conditions A-D and failure trigger F (margin rule unless stated)
+      auroc_min: 0.70          # A
+      budget: 0.20             # B: delta = R_rand - R_rule at this budget (0/1, pooled)
+      delta_min: 0.05          # B (value ~0.041 was already visible before pre-registration)
+      crc_alpha: 0.20          # D (cost loss)
+      crc_min_bearings: 7      # D: realized held-out R_b <= alpha on >= 7/9 bearings
+      fail_auroc: 0.60         # F
+    ptq:
+      act_range: minmax        # per-tensor min/max over all fold-training windows, no augmentation
   gate_gm:                     # pre-registered (sec 6)
     alpha: 0.10
     deferral_budget: 0.20
