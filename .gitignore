@@ -1,6 +1,7 @@
 # --- Datasets & Heavy Checkpoints ---
 data/raw/
 data/processed/
+data/processed_13k3/
 *.mat
 *.npz
 *.h5

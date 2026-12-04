@@ -1,4 +1,4 @@
-"""Slice 1 guards. Runs without data/: every npz used here is synthetic and lives in tmp_path."""
+"""Slice 1/2 guards. Runs without data/: every npz and .mat used here is synthetic and lives in tmp dirs."""
 import sys
 from pathlib import Path
 
@@ -8,11 +8,15 @@ import numpy as np
 import pytest
 import torch
 import torch.nn as nn
+import scipy.io as sio
 
+from ml.src.data.build_paderborn import build_dataset, segment_windows, split_bearings
+from ml.src.dsp import features as F
 from ml.src.dsp.features import compute_artifact_hash
 from ml.src.models import data as D
 from ml.src.models.edge import MODEL_NAMES, build_model, inspect_model
-from ml.src.models.eval_machine_shift import bearing_stats, conformal_qhat, gate_verdict
+from ml.src.models.eval_machine_shift import bearing_stats, conformal_qhat, gate_g0, gate_verdict
+from ml.src.models.train_cv import assert_out_dir_compatible, run_dir
 
 CFG = D.load_cfg()
 # compute_artifact_hash of the pre-Phase-1 config with no npz files present: covers
@@ -176,3 +180,158 @@ def test_bearing_stats_hand_case():
     assert st["err_auroc"] == pytest.approx(0.5)
     assert st["defer_rate"] == 0.25 and st["r_b"] == 0.25  # theta = 2.8: only the 0.1-margin error
     assert st["lac_cov"] == 0.5
+
+
+# --- Slice 2: list-valued splits, wideband profile, arm separation ---
+
+def test_list_valued_split_goes_to_ood_pool():
+    assert split_bearings(["KB23", "KB24"]) == [(3, "KB23"), (3, "KB24")]
+    assert split_bearings({0: ["K001"], "1": ["KA04", "KA15"]}) == [(0, "K001"), (1, "KA04"), (1, "KA15")]
+    assert isinstance(CFG["splits"]["ood_combined"], list)  # the shape that used to crash on .items()
+    for spec in CFG["splits"].values():
+        assert split_bearings(spec)
+
+
+def test_wideband_profile_leaves_frozen_blocks_alone():
+    wide = F.load_config(str(D.CONFIG_PATH), profile="wideband")
+    ds = wide["dataset"]
+    assert ds["fs_target"] == pytest.approx(ds["fs_orig"] * ds["resample_up"] / ds["resample_down"])
+    assert (ds["win_len"], ds["train_stride"], ds["eval_stride"]) == (4096, 2048, 4096)
+    assert ds["processed_dir"] != CFG["dataset"]["processed_dir"]
+    assert wide["dsp"]["bp_low_hz"] is None  # never inherits the 3.2 kHz band
+    base = F.load_config(str(D.CONFIG_PATH))
+    assert base["dataset"] == CFG["dataset"] and base["dsp"] == CFG["dsp"]
+    assert np.array_equal(F.DSPFeatureExtractor(base).raw_spec_edges, np.linspace(0, 448, 129, dtype=int))
+    edges = F.DSPFeatureExtractor(dict(wide, dsp=dict(wide["dsp"], bp_low_hz=2000.0, bp_high_hz=4000.0))).raw_spec_edges
+    assert edges[-1] * ds["fs_target"] / ds["win_len"] <= 6000.0 and np.all(np.diff(edges) > 0)
+
+
+def test_wideband_stride_2048_overlap():
+    sig = np.random.default_rng(0).standard_normal((2, 4096 + 2048 * 6 + 100)).astype(np.float32)
+    X = segment_windows(sig[0], sig[1], 4096, 2048)
+    meta = np.array(["K001:a.mat"] * len(X))
+    assert X.shape == (7, 2, 4096)
+    assert np.array_equal(X[:-1, :, 2048:], X[1:, :, :2048])
+    D.assert_chronological(X, meta, overlap=True)
+    idx = D.nonoverlap_indices(meta, np.ones(len(X), bool))
+    assert np.array_equal(np.concatenate(list(X[idx]), axis=1), sig[:, : 4096 * len(idx)])  # stride 4096
+    with pytest.raises(AssertionError, match="chronological"):
+        D.assert_chronological(segment_windows(sig[0], sig[1], 4096, 4096), meta[:3], overlap=True)
+
+
+def test_frozen_directory_is_never_overwritten(tmp_path):
+    F.assert_not_frozen(tmp_path, frozen_dir=tmp_path)  # empty: a first build is allowed
+    np.savez(tmp_path / "train.npz", a=1)
+    with pytest.raises(RuntimeError, match="frozen"):
+        F.assert_not_frozen(tmp_path, frozen_dir=tmp_path)
+    F.assert_not_frozen(tmp_path / "other", frozen_dir=tmp_path)
+
+
+def test_hash_covers_ood_only_when_requested(tmp_path):
+    splits = ("train", "val", "test", "ood_combined")
+    base, wide = compute_artifact_hash(CFG, str(tmp_path)), compute_artifact_hash(CFG, str(tmp_path), splits)
+    np.savez(tmp_path / "ood_combined.npz", a=1)
+    assert compute_artifact_hash(CFG, str(tmp_path)) == base
+    assert compute_artifact_hash(CFG, str(tmp_path), splits) != wide
+
+
+def _write_mat(path, label, rng, seconds=1.0, fs=64000):
+    """Paderborn-shaped record: 100 Hz current; faulty vibration rings at 3.5 kHz 90 times a second."""
+    n = int(seconds * fs)
+    t = np.arange(n) / fs
+    vib = 0.1 * rng.standard_normal(n)
+    if label:
+        tau = t % (1 / 90)
+        vib += np.exp(-tau * 1500) * np.sin(2 * np.pi * 3500 * tau)
+    cur = np.sin(2 * np.pi * 100 * t) + 0.01 * rng.standard_normal(n)
+    Y = np.zeros((1, 2), dtype=[("Name", "O"), ("Data", "O")])
+    Y[0, 0], Y[0, 1] = ("vibration_1", vib), ("phase_current_1", cur)
+    sio.savemat(path, {"rec": {"Y": Y}})
+
+
+@pytest.fixture(scope="module")
+def wideband_build(tmp_path_factory):
+    """Full wideband build (raw .mat -> npz -> band selection -> features) on synthetic signals."""
+    root = tmp_path_factory.mktemp("wideband")
+    cfg = F.load_config(str(D.CONFIG_PATH), profile="wideband")
+    cfg["dataset"].update(raw_dir=str(root / "raw"), processed_dir=str(root / "proc"))
+    rng = np.random.default_rng(0)
+    for spec in cfg["splits"].values():
+        for label, b in split_bearings(spec):
+            (root / "raw" / b).mkdir(parents=True)
+            _write_mat(root / "raw" / b / f"N15_M07_F10_{b}_1.mat", label, rng)
+    build_dataset(cfg=cfg)
+    F.run_step2(cfg=cfg)
+    return cfg, root / "proc"
+
+
+def test_wideband_build_end_to_end(wideband_build):
+    cfg, proc = wideband_build
+    train = D.load_split("train", proc, arm="13k3")  # runs the stride-2048 overlap assertion
+    assert train["X"].shape[1:] == (2, 4096) and train["S"].shape[1:] == (2, 128)
+    assert len(set(train["bearing"])) == 9
+    first = train["meta"] == train["meta"][0]
+    assert first.sum() == 5  # 13334 samples -> starts 0, 2048, ..., 8192
+    assert np.array_equal(train["X"][first][:-1, :, 2048:], train["X"][first][1:, :, :2048])
+
+    val = D.load_split("val", proc, arm="13k3")
+    assert (val["meta"] == val["meta"][0]).sum() == 3  # eval stride 4096
+    assert set(D.load_split("ood_combined", proc, arm="13k3")["bearing"]) == {"KB23"}
+    with np.load(proc / "ood_combined.npz") as z:
+        assert set(z["y"].tolist()) == {3}
+
+    lo, hi = cfg["dsp"]["bp_low_hz"], cfg["dsp"]["bp_high_hz"]
+    assert lo <= 3500 <= hi  # the sweep finds the impulsive resonance
+    h = D.expected_cfg_hash("13k3", proc)
+    assert h == compute_artifact_hash(cfg, str(proc), cfg["dataset"]["hash_splits"]) != D.FROZEN_CFG_HASH
+    with pytest.raises(AssertionError, match="cfg_hash"):
+        D.load_split("train", proc, arm="3k2")  # arms cannot be mixed
+    with pytest.raises(ValueError, match="forbidden"):
+        D.load_split("test", proc, arm="13k3")
+
+
+def test_band_selection_rejects_other_bearings():
+    cfg = F.load_config(str(D.CONFIG_PATH), profile="wideband")
+    train = sorted(b for bs in cfg["splits"]["train"].values() for b in bs)
+    vib = np.zeros((10, 4096), np.float32)
+    for wrong in (train + ["K004"], train[:-1] + ["KB24"], train):
+        bearing = np.array((wrong + ["x"] * 10)[:10])
+        with pytest.raises(ValueError, match="training bearings"):
+            F.select_envelope_band(vib, bearing, cfg)
+
+
+def test_build_prints_nothing_about_locked_splits(tmp_path, capsys):
+    cfg = F.load_config(str(D.CONFIG_PATH), profile="wideband")
+    cfg["dataset"].update(raw_dir=str(tmp_path / "raw"), processed_dir=str(tmp_path / "proc"))
+    cfg["splits"] = {"test": {0: ["K005"]}, "ood_combined": ["KB24"]}
+    rng = np.random.default_rng(0)
+    for b in ("K005", "KB24"):
+        (tmp_path / "raw" / b).mkdir(parents=True)
+        _write_mat(tmp_path / "raw" / b / f"N15_M07_F10_{b}_1.mat", 0, rng, seconds=0.5)
+    build_dataset(cfg=cfg)
+    out = capsys.readouterr()
+    assert out.out.count("Saved") == 2
+    assert all(word not in out.out + out.err for word in ("X=", "class_counts", "Building"))
+
+
+def test_arm_output_directories(tmp_path):
+    assert run_dir(False).name == "slice1" and run_dir(True).name == "slice1_smoke"
+    assert run_dir(False, "13k3").name == "slice2_13k3" and run_dir(True, "13k3").name == "slice2_13k3_smoke"
+    assert run_dir(False, "13k3", tmp_path / "x") == tmp_path / "x"
+    assert run_dir(True, "13k3", tmp_path / "x").name == "x_smoke"
+    np.savez(tmp_path / "E1_f0_s0.npz", cfg_hash="aaa")
+    assert_out_dir_compatible(tmp_path, "aaa")
+    with pytest.raises(RuntimeError, match="another --out-dir"):
+        assert_out_dir_compatible(tmp_path, "bbb")
+
+
+def test_gate_g0():
+    g0 = CFG["phase1"]["gate_g0"]
+
+    def summary(mf1, worst):
+        return {"win_pooled": np.array([mf1] * 3), "pooled_worst": np.array([worst] * 3)}
+
+    good, bad = summary(0.61, 0.36), summary(0.70, 0.34)
+    assert gate_g0({"E1": bad, "E1-noRMS": good}, g0)[0] == "PASS"
+    assert gate_g0({"E1": bad, "E1-noRMS": bad, "E0": good}, g0)[0] == "FAIL"  # E0 cannot pass the gate
+    assert gate_g0({"E1": bad}, g0)[0] == "INCOMPLETE"

@@ -60,6 +60,32 @@ dsp:
     - "cur_crest"
     - "cur_nonfund_ratio"
 
+# Build profiles: shallow overrides of `dataset` / `dsp` (--profile NAME). Outside both blocks,
+# so the frozen 3.2 kHz cfg_hash is unaffected.
+profiles:
+  wideband:                  # IIS3DWB arm (PHASE1_SPEC sec 2 / 5.3)
+    dataset:
+      processed_dir: "data/processed_13k3"
+      fs_target: 13333.333333333334   # 64 kHz * 5 / 24
+      resample_up: 5
+      resample_down: 24
+      win_len: 4096          # 307.2 ms, 3.255 Hz FFT resolution
+      train_stride: 2048     # 50% overlap
+      eval_stride: 4096
+      hash_splits: ["train", "val", "test", "ood_combined"]
+    dsp:
+      bp_low_hz: null        # chosen by features.py from the train-only spectral-kurtosis sweep
+      bp_high_hz: null
+      band_search:
+        f_min_hz: 500.0
+        f_max_hz: 6300.0     # below the 6666.7 Hz Nyquist
+        bandwidths_hz: [1000.0, 1500.0, 2000.0, 3000.0, 4000.0]
+        step_hz: 250.0
+      trim_samples: 256      # 19.2 ms (3.2 kHz arm: 64 samples = 20 ms)
+      hf_band_hz: [2000.0, 6000.0]
+      raw_spec_max_bin: 1843 # raw channel pools k=1..1843 (<= 6000 Hz) into 128 bins
+      supply_tol_hz: 2.0     # 60 Hz falls between bins 18 (58.6 Hz) and 19 (61.8 Hz)
+
 # Phase 1 (docs/PHASE1_SPEC.md). Outside `dataset`/`dsp`, so cfg_hash is unaffected.
 phase1:
   # Held-out bearings per fold [Healthy, Outer, Inner]. Frozen from
@@ -93,6 +119,9 @@ phase1:
     confirmed_cov_below: 0.80
     err_auroc_floor: 0.60
     null_cov_tolerance: 0.05
+  gate_g0:                     # pre-registered (sec 7): E1 or E1-noRMS must meet both
+    min_mf1: 0.60
+    min_worst_recall: 0.35
   cost_matrix:                 # C[true][pred], order [Healthy, Outer, Inner]; provisional (sec 4.5)
     - [0, 1, 1]
     - [10, 0, 2]

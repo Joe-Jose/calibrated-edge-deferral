@@ -1,4 +1,4 @@
-"""Bearing-disjoint 3-fold OOF training of the edge models (PHASE1_SPEC sec 3, Slice 1)."""
+"""Bearing-disjoint 3-fold OOF training of the edge models (PHASE1_SPEC sec 3), per sensor arm."""
 import argparse
 import math
 import sys
@@ -17,9 +17,22 @@ from ml.src.models import data as D
 from ml.src.models.edge import MODEL_NAMES, build_model, inspect_model
 
 
-def run_dir(smoke: bool) -> Path:
+def run_dir(smoke: bool, arm: str = "3k2", out_dir=None) -> Path:
     # Smoke outputs live apart so they can never overwrite or mix with real runs
-    return D.ROOT / "runs" / ("slice1_smoke" if smoke else "slice1")
+    base = Path(out_dir) if out_dir else D.ROOT / "runs" / D.ARMS[arm]["runs"]
+    if smoke and not base.name.endswith("_smoke"):
+        base = base.with_name(base.name + "_smoke")
+    return base
+
+
+def assert_out_dir_compatible(out_dir: Path, cfg_hash: str) -> None:
+    """Refuses to write next to (or over) OOF files that came from a different dataset build."""
+    for p in sorted(Path(out_dir).glob("*.npz")):
+        if p.name.startswith(MODEL_NAMES):
+            with np.load(p, allow_pickle=False) as z:
+                found = str(z["cfg_hash"])
+            if found != cfg_hash:
+                raise RuntimeError(f"{p} has cfg_hash={found}, this run is {cfg_hash}: use another --out-dir")
 
 
 @torch.no_grad()
@@ -46,7 +59,7 @@ def bearing_probe(feats: np.ndarray, y: np.ndarray, bearing: np.ndarray, meta: n
     return float(np.mean(accs))
 
 
-def run_one(name, fold, seed, data, masks, cfg, device, smoke, out_dir) -> dict:
+def run_one(name, fold, seed, data, masks, cfg, device, smoke, out_dir, arm, cfg_hash) -> dict:
     recipe, aug = cfg["phase1"]["recipe"], cfg["phase1"]["augment"]
     z_clip = float(cfg["dsp"]["z_clip"])
     epochs = 2 if smoke else recipe["epochs"]
@@ -89,7 +102,7 @@ def run_one(name, fold, seed, data, masks, cfg, device, smoke, out_dir) -> dict:
     t0 = time.time()
     with open(out_dir / f"{tag}.log", "w", encoding="utf-8") as log:
         log.write(
-            f"{tag} smoke={smoke} device={device} torch={torch.__version__} params={info['n_params']} "
+            f"{tag} arm={arm} cfg_hash={cfg_hash} smoke={smoke} device={device} torch={torch.__version__} params={info['n_params']} "
             f"train_windows={n} oof_windows={len(va)} heldout={sorted(set(data['bearing'][va].tolist()))}\n"
             f"recipe={recipe} epochs={epochs} augment={aug} log_rms_mu={mu:.6f} log_rms_sd={sd:.6f}\n"
         )
@@ -137,7 +150,7 @@ def run_one(name, fold, seed, data, masks, cfg, device, smoke, out_dir) -> dict:
         logits=logits.astype(np.float32), features=feats.astype(np.float32), y=y_va,
         meta=data["meta"][va], bearing=data["bearing"][va], file_key=data["meta"][va],
         fold=fold, seed=seed, model=name, smoke=smoke,
-        cfg_hash="synthetic" if smoke else D.FROZEN_CFG_HASH,
+        cfg_hash=cfg_hash, arm=arm,
     )
     # Last-epoch weights + this fold's log(vib_rms) scaler, for INT8 PTQ-sim and OOD scoring
     torch.save(
@@ -157,6 +170,9 @@ def main(argv=None):
     ap.add_argument("--seed", choices=["0", "1", "2", "all"], default="all")
     ap.add_argument("--smoke", action="store_true", help="synthetic data, 2 epochs")
     ap.add_argument("--device", default="auto", help="auto | cpu | cuda")
+    ap.add_argument("--arm", choices=list(D.ARMS), default="3k2", help="sensor arm (dataset build)")
+    ap.add_argument("--data-dir", default=None, help="override the arm's processed data folder")
+    ap.add_argument("--out-dir", default=None, help="override the arm's runs/ folder")
     args = ap.parse_args(argv)
 
     cfg = D.load_cfg()
@@ -167,19 +183,24 @@ def main(argv=None):
         device = args.device
 
     if args.smoke:
-        data = D.make_synthetic(folds)
+        data = D.make_synthetic(folds, win=D.arm_dataset(cfg, args.arm)["win_len"])
+        cfg_hash = "synthetic"
     else:
-        data = D.load_split("train")
+        proc = D.data_dir(args.arm, args.data_dir)
+        data = D.load_split("train", proc, arm=args.arm)
+        cfg_hash = D.expected_cfg_hash(args.arm, proc)
         D.assert_matches_sgkf(data["y"], data["bearing"], folds)
+    del data["X"]  # raw windows are only needed for the load-time ordering asserts
     masks = D.build_folds(data["y"], data["bearing"], folds)
 
-    out_dir = run_dir(args.smoke)
+    out_dir = run_dir(args.smoke, args.arm, args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    assert_out_dir_compatible(out_dir, cfg_hash)
     sel_folds = range(len(folds)) if args.fold == "all" else [int(args.fold)]
     sel_seeds = cfg["phase1"]["seeds"] if args.seed == "all" else [int(args.seed)]
 
-    print(f"{args.model} | device={device} | {'SMOKE (synthetic)' if args.smoke else 'cfg_hash=' + D.FROZEN_CFG_HASH}"
-          f" | outputs: {out_dir}")
+    print(f"{args.model} | arm={args.arm} | device={device} | "
+          f"{'SMOKE (synthetic)' if args.smoke else 'cfg_hash=' + cfg_hash} | outputs: {out_dir}")
     for k, held in enumerate(folds):
         print(f"  fold {k} held out: {held}")
     print(f"{'fold':>4} {'seed':>4} {'train_acc':>9} {'oof_acc':>8} {'oof_mf1':>8} {'worst_rec':>9} {'bid_probe':>9}")
@@ -187,7 +208,7 @@ def main(argv=None):
     results = []
     for fold in sel_folds:
         for seed in sel_seeds:
-            r = run_one(args.model, fold, seed, data, masks, cfg, device, args.smoke, out_dir)
+            r = run_one(args.model, fold, seed, data, masks, cfg, device, args.smoke, out_dir, args.arm, cfg_hash)
             results.append(r)
             print(f"{fold:>4} {seed:>4} {r['train_acc']:>9.4f} {r['oof_acc']:>8.4f} {r['mf1']:>8.4f} "
                   f"{r['recall'].min():>9.4f} {r['probe']:>9.4f}", flush=True)

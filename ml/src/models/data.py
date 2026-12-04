@@ -1,4 +1,5 @@
-"""Slice 1 data layer: guarded loading, ordering asserts, folds, in-fold scaling, S augmentations."""
+"""Edge data layer: guarded loading, ordering asserts, folds, in-fold scaling, S augmentations."""
+import json
 import re
 from pathlib import Path
 
@@ -7,7 +8,7 @@ import torch
 import yaml
 from sklearn.model_selection import StratifiedGroupKFold
 
-from ml.src.dsp.features import FEATURE_NAMES
+from ml.src.dsp.features import FEATURE_NAMES, MANIFEST_NAME
 
 ROOT = Path(__file__).resolve().parents[3]
 CONFIG_PATH = ROOT / "ml" / "configs" / "experiment.yaml"
@@ -16,11 +17,36 @@ LOADABLE_SPLITS = ("train", "val", "ood_combined")  # whitelist: `test` can neve
 OOD_TEST_BEARINGS = ("KB24", "KB27")                # locked, dropped at load time
 META_RE = re.compile(r"^(K[ABI]?\d+):[^:/\\]+\.mat$")  # "{bearing}:{file.mat}", no window index
 VIB_RMS = FEATURE_NAMES.index("vib_rms")
+ARMS = {  # sensor arms: build profile, default runs/ folder, label
+    "3k2": {"profile": None, "runs": "slice1", "label": "3.2 kHz"},
+    "13k3": {"profile": "wideband", "runs": "slice2_13k3", "label": "13.333 kHz"},
+}
 
 
 def load_cfg() -> dict:
     with open(CONFIG_PATH, "r") as f:
         return yaml.safe_load(f)
+
+
+def arm_dataset(cfg: dict, arm: str) -> dict:
+    """The `dataset` block of an arm (its profile merged over the base block)."""
+    profile = ARMS[arm]["profile"]
+    return {**cfg["dataset"], **(cfg["profiles"][profile]["dataset"] if profile else {})}
+
+
+def data_dir(arm: str, override=None) -> Path:
+    return Path(override) if override else ROOT / arm_dataset(load_cfg(), arm)["processed_dir"]
+
+
+def expected_cfg_hash(arm: str, proc: Path) -> str:
+    """The frozen constant for 3.2 kHz; for a profile build, what its manifest records."""
+    if ARMS[arm]["profile"] is None:
+        return FROZEN_CFG_HASH
+    manifest = Path(proc) / MANIFEST_NAME
+    if not manifest.exists():
+        raise FileNotFoundError(f"{manifest} missing: run features.py --profile {ARMS[arm]['profile']}")
+    with open(manifest) as f:
+        return json.load(f)["cfg_hash"]
 
 
 def parse_bearings(meta: np.ndarray) -> np.ndarray:
@@ -53,17 +79,18 @@ def assert_chronological(X: np.ndarray, meta: np.ndarray, overlap: bool) -> None
         )
 
 
-def load_split(name: str, proc_dir=None) -> dict:
+def load_split(name: str, proc_dir=None, arm: str = "3k2") -> dict:
     """Aligned raw X + features for a whitelisted split, with OOD-test bearings removed."""
     if name not in LOADABLE_SPLITS:
         raise ValueError(f"load_split({name!r}) is forbidden; only {LOADABLE_SPLITS}. `test` is locked.")
     cfg = load_cfg()
-    proc = Path(proc_dir) if proc_dir else ROOT / cfg["dataset"]["processed_dir"]
+    proc = data_dir(arm, proc_dir)
+    want_hash, win_len = expected_cfg_hash(arm, proc), arm_dataset(cfg, arm)["win_len"]
 
     with np.load(proc / f"features_{name}.npz", allow_pickle=False) as feat:
         cfg_hash = str(feat["cfg_hash"])
         S, F_raw, y, meta = feat["S"], feat["F_raw"], feat["y"], feat["meta"]
-    assert cfg_hash == FROZEN_CFG_HASH, f"features_{name}.npz has cfg_hash={cfg_hash}"
+    assert cfg_hash == want_hash, f"features_{name}.npz has cfg_hash={cfg_hash}, arm {arm} expects {want_hash}"
 
     with np.load(proc / f"{name}.npz", allow_pickle=False) as raw:
         y_raw, meta_raw = raw["y"], raw["meta"]
@@ -74,6 +101,7 @@ def load_split(name: str, proc_dir=None) -> dict:
         f"{name}.npz and features_{name}.npz rows are not aligned"
     )
 
+    assert X.shape[-1] == win_len, f"{name}.npz windows are {X.shape[-1]} long, arm {arm} expects {win_len}"
     bearing = parse_bearings(meta)
     keep = ~np.isin(bearing, OOD_TEST_BEARINGS)
     X, S, F_raw, y, meta, bearing = (a[keep] for a in (X, S, F_raw, y, meta, bearing))
@@ -159,10 +187,11 @@ def augment_log_rms(log_rms: torch.Tensor, gen: torch.Generator, jitter: float) 
     return log_rms + (2.0 * u - 1.0) * jitter
 
 
-def make_synthetic(folds: list, seed: int = 0, files_per_bearing: int = 3, wins_per_file: int = 21) -> dict:
+def make_synthetic(folds: list, seed: int = 0, files_per_bearing: int = 3, wins_per_file: int = 21,
+                   win: int = 1024) -> dict:
     """Smoke-test stand-in for load_split('train'): same keys, meta strings and 50% overlap."""
     rng = np.random.default_rng(seed)
-    win, hop = 1024, 512
+    hop = win // 2
     X, S, F_raw, y, meta = [], [], [], [], []
     for b in sorted(b for f in folds for b in f):
         label = 1 if b.startswith("KA") else 2 if b.startswith("KI") else 0

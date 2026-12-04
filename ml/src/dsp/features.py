@@ -1,6 +1,9 @@
+import argparse
+import csv
 import os
 import hashlib
 import json
+from pathlib import Path
 import yaml
 import numpy as np
 from tqdm import tqdm
@@ -9,10 +12,13 @@ from scipy.signal.windows import hann
 from sklearn.covariance import LedoitWolf
 from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import StratifiedGroupKFold
-from sklearn.metrics import f1_score, recall_score, roc_auc_score
+from sklearn.metrics import f1_score, recall_score
 
 CONFIG_PATH = os.path.join("ml", "configs", "experiment.yaml")
 ALLOW_DIAG_WARN = False
+FROZEN_PROC_DIR = Path(__file__).resolve().parents[3] / "data" / "processed"
+HASH_SPLITS = ("train", "val", "test")  # inputs of the frozen cfg_hash=cdc1e23be589
+MANIFEST_NAME = "build_manifest.json"
 
 # 19 features (no hardcoded shaft/bearing frequencies)
 FEATURE_NAMES = [
@@ -27,9 +33,13 @@ FEATURE_NAMES = [
 ]
 
 
-def load_config(path: str = CONFIG_PATH) -> dict:
+def load_config(path: str = CONFIG_PATH, profile: str = None) -> dict:
+    """Config with `profiles.<profile>` shallow-merged over `dataset` and `dsp`."""
     with open(path, "r") as f:
         cfg = yaml.safe_load(f)
+    if profile:
+        for block, override in cfg["profiles"][profile].items():
+            cfg[block] = {**cfg[block], **override}
     if not cfg.get("dataset", {}).get("step1_verified", False):
         raise RuntimeError("Step 1 gate not verified! Set dataset.step1_verified: true in experiment.yaml.")
     return cfg
@@ -43,10 +53,18 @@ def file_sha256(path: str) -> str:
     return h.hexdigest()
 
 
-def compute_artifact_hash(cfg: dict, proc_dir: str) -> str:
+def assert_not_frozen(proc_dir, frozen_dir=FROZEN_PROC_DIR) -> None:
+    """Refuses to write into the 3.2 kHz artifact directory once it holds any npz."""
+    if Path(proc_dir).resolve() == Path(frozen_dir).resolve() and any(Path(frozen_dir).glob("*.npz")):
+        raise RuntimeError(
+            f"{frozen_dir} holds the frozen 3.2 kHz artifacts and is never overwritten. Use --profile wideband."
+        )
+
+
+def compute_artifact_hash(cfg: dict, proc_dir: str, splits=HASH_SPLITS) -> str:
     """Reproducible hash over dataset config, dsp config, feature names, and split file contents."""
     file_hashes = {}
-    for split in ["train", "val", "test"]:
+    for split in splits:
         p = os.path.join(proc_dir, f"{split}.npz")
         file_hashes[split] = file_sha256(p) if os.path.exists(p) else None
     payload = {
@@ -106,8 +124,11 @@ class DSPFeatureExtractor:
         self.env_peak_mask = self._band_mask([self.dsp["env_low_hz"][0], self.dsp["env_mid_hz"][1]])
         self.cur_search_mask = self._band_mask(self.dsp["cur_fund_search_hz"])
 
-        # Raw spectrum pooling edges: k=1..448 (3.125 - 1400.0 Hz) -> 128 bins (trivial integer loop in C++)
-        self.raw_spec_edges = np.linspace(0, 448, self.spec_bins + 1, dtype=int)
+        # Raw spectrum pooling edges -> 128 bins (trivial integer loop in C++).
+        # Default k=1..448 (3.125 - 1400.0 Hz at 3.2 kHz); the wideband profile sets its own top bin.
+        max_bin = int(self.dsp.get("raw_spec_max_bin", 448))
+        assert self.spec_bins <= max_bin <= len(self.freqs), f"raw_spec_max_bin={max_bin} out of range"
+        self.raw_spec_edges = np.linspace(0, max_bin, self.spec_bins + 1, dtype=int)
 
     def _band_mask(self, band_hz):
         return (self.freqs >= np.float32(band_hz[0])) & (self.freqs <= np.float32(band_hz[1]))
@@ -187,7 +208,7 @@ class DSPFeatureExtractor:
              for i in range(self.spec_bins)],
             dtype=np.float32,
         )
-        env_128 = P_e[1 : 1 + self.spec_bins]  # Exact bins k=2..129 (6.25 - 403.125 Hz)
+        env_128 = P_e[1 : 1 + self.spec_bins]  # Exact bins k=2..129 (6.25-403 Hz at 3.2k, 6.5-420 Hz at 13.3k)
         spec_2x128 = np.stack([self._norm_log_spec(raw_128), self._norm_log_spec(env_128)], axis=0)
 
         # --- Group D: Motor Current MCSA ---
@@ -212,16 +233,101 @@ class DSPFeatureExtractor:
         ], dtype=np.float32)
         return feats, spec_2x128, np.float32(f_dom), np.float32(P_v_tot), np.float32(P_e_tot)
 
-    def extract_batch(self, X: np.ndarray, desc: str = "Extracting"):
+    def extract_batch(self, X: np.ndarray, desc: str = "Extracting", progress: bool = True):
         N = X.shape[0]
         F = np.empty((N, len(FEATURE_NAMES)), dtype=np.float32)
         S = np.empty((N, 2, self.spec_bins), dtype=np.float32)
         f_doms = np.empty(N, dtype=np.float32)
         pv_tots = np.empty(N, dtype=np.float32)
         pe_tots = np.empty(N, dtype=np.float32)
-        for i in tqdm(range(N), desc=desc, leave=True):
+        for i in tqdm(range(N), desc=desc, leave=True, disable=not progress):
             F[i], S[i], f_doms[i], pv_tots[i], pe_tots[i] = self.extract_one(X[i])
         return F, S, f_doms, pv_tots, pe_tots
+
+
+def candidate_bands(search: dict) -> list:
+    """[(f_low, f_high)] for every bandwidth, slid by step_hz inside [f_min_hz, f_max_hz]."""
+    bands = []
+    for bw in search["bandwidths_hz"]:
+        n = int((search["f_max_hz"] - search["f_min_hz"] - bw) // search["step_hz"]) + 1
+        for i in range(max(n, 0)):
+            lo = float(search["f_min_hz"] + i * search["step_hz"])
+            bands.append((lo, lo + float(bw)))
+    return bands
+
+
+def band_spectral_kurtosis(windows: np.ndarray, fs: float, bands: list, trim: int, chunk: int = 512) -> np.ndarray:
+    """(n_windows, n_bands) spectral kurtosis E|a|^4 / E[|a|^2]^2 - 2 of each band's complex envelope a."""
+    n, L = windows.shape
+    freqs = np.fft.rfftfreq(L, 1.0 / fs)
+    out = np.empty((n, len(bands)))
+    for s in range(0, n, chunk):
+        w = windows[s : s + chunk].astype(np.float64)
+        spec = np.fft.rfft(w - w.mean(axis=1, keepdims=True), axis=1)
+        for j, (lo, hi) in enumerate(bands):
+            sel = np.flatnonzero((freqs >= lo) & (freqs < hi))
+            Z = np.zeros((len(w), L), dtype=np.complex128)
+            Z[:, sel] = 2.0 * spec[:, sel]  # positive frequencies only -> analytic signal
+            p = np.abs(np.fft.ifft(Z, axis=1)[:, trim : L - trim]) ** 2
+            out[s : s + len(w), j] = np.mean(p * p, axis=1) / (np.mean(p, axis=1) ** 2 + 1e-30) - 2.0
+    return out
+
+
+def select_envelope_band(vib: np.ndarray, bearing: np.ndarray, cfg: dict) -> dict:
+    """Label-free kurtogram sweep over the 9 training bearings, and no others.
+
+    Band score = mean over bearings of the bearing's median window spectral kurtosis.
+    `fold_bands` is a diagnostic: the band each CV fold's 6 training bearings alone would pick.
+    """
+    train = {b for bs in cfg["splits"]["train"].values() for b in bs}
+    found = set(bearing.tolist())
+    if found != train:
+        raise ValueError(f"Band selection needs exactly the training bearings {sorted(train)}, got {sorted(found)}")
+
+    bands = candidate_bands(cfg["dsp"]["band_search"])
+    fs = float(cfg["dataset"]["fs_target"])
+    trim = int(cfg["dsp"]["trim_samples"])
+    names = sorted(train)
+    per_bearing = np.stack([
+        np.median(band_spectral_kurtosis(vib[bearing == b], fs, bands, trim), axis=0)
+        for b in tqdm(names, desc="Kurtogram (train)")
+    ])
+    scores = per_bearing.mean(axis=0)
+    best = int(np.argmax(scores))
+    fold_bands = {
+        int(k): bands[int(np.argmax(per_bearing[[b not in held for b in names]].mean(axis=0)))]
+        for k, held in cfg["phase1"]["folds"].items()
+    }
+    return {
+        "band": bands[best],
+        "bands": bands,
+        "scores": scores,
+        "bearings": names,
+        "per_bearing": per_bearing,
+        "best": best,
+        "fold_bands": fold_bands,
+    }
+
+
+def report_band_selection(sel: dict, search: dict, proc_dir: str) -> None:
+    lo, hi = sel["band"]
+    print("\n=== ENVELOPE BAND SELECTION (spectral kurtosis, 9 training bearings only) ===")
+    print(f"Candidates: {len(sel['bands'])} | top 5 by mean(per-bearing median SK):")
+    for j in np.argsort(-sel["scores"], kind="stable")[:5]:
+        print(f"  [{sel['bands'][j][0]:6.0f}, {sel['bands'][j][1]:6.0f}] Hz  SK={sel['scores'][j]:.4f}")
+    print("Per-bearing median SK at the chosen band: "
+          + " ".join(f"{b}={v:.2f}" for b, v in zip(sel["bearings"], sel["per_bearing"][:, sel["best"]])))
+    print("Diagnostic, band from each fold's 6 training bearings: "
+          + " | ".join(f"fold {k}: [{a:.0f}, {b:.0f}]" for k, (a, b) in sel["fold_bands"].items()))
+    if lo <= search["f_min_hz"] or hi >= search["f_max_hz"]:
+        print("NOTE: the chosen band touches the edge of the search range.")
+    print(f"CHOSEN ENVELOPE BAND: [f_low, f_high] = [{lo:.0f}, {hi:.0f}] Hz")
+
+    with open(os.path.join(proc_dir, "band_selection.csv"), "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["f_low_hz", "f_high_hz", "score", *sel["bearings"]])
+        for j, (a, b) in enumerate(sel["bands"]):
+            w.writerow([a, b, sel["scores"][j], *sel["per_bearing"][:, j].tolist()])
 
 
 def compute_lobo_ood_threshold(F_healthy: np.ndarray, bearing_ids: np.ndarray, pct: float, n_boot: int = 1000):
@@ -249,17 +355,34 @@ def compute_lobo_ood_threshold(F_healthy: np.ndarray, bearing_ids: np.ndarray, p
     return point_est, (ci_lo, ci_hi), blocks, unique_b
 
 
-def run_step2():
-    cfg = load_config()
+def run_step2(profile: str = None, cfg: dict = None):
+    cfg = cfg or load_config(profile=profile)
     proc_dir = cfg["dataset"]["processed_dir"]
+    assert_not_frozen(proc_dir)
+    manifest_path = os.path.join(proc_dir, MANIFEST_NAME)
+    if os.path.exists(manifest_path):
+        os.remove(manifest_path)  # re-written only if this build completes
     z_clip = float(cfg["dsp"]["z_clip"])
     ood_pct = float(cfg["dsp"]["ood_percentile"])
     eps = float(cfg["dsp"]["eps"])
     ood_names = cfg["dsp"]["ood_features"]
     ood_idx = np.array([FEATURE_NAMES.index(n) for n in ood_names], dtype=np.int64)
 
+    # Envelope band: must be fixed before the extractor is built and before hashing
+    search = cfg["dsp"].get("band_search")
+    selection = None
+    if search:
+        with np.load(os.path.join(proc_dir, "train.npz"), allow_pickle=False) as d:
+            rows = d["y"] < 3
+            vib = d["X"][rows, 0]
+            bearing = np.array([str(m).split(":")[0] for m in d["meta"][rows]])
+        selection = select_envelope_band(vib, bearing, cfg)
+        del vib
+        cfg["dsp"]["bp_low_hz"], cfg["dsp"]["bp_high_hz"] = selection["band"]
+        report_band_selection(selection, search, proc_dir)
+
     extractor = DSPFeatureExtractor(cfg)
-    cfg_hash = compute_artifact_hash(cfg, proc_dir)
+    cfg_hash = compute_artifact_hash(cfg, proc_dir, cfg["dataset"].get("hash_splits", HASH_SPLITS))
     expected_train_bearings = {b for bs in cfg["splits"]["train"].values() for b in bs}
 
     raw_splits = {}
@@ -277,18 +400,25 @@ def run_step2():
             ood_meta_list.append(d["meta"][ood_mask][::step])
 
         X_id, y_id, meta_id = d["X"][id_mask], d["y"][id_mask], d["meta"][id_mask]
-        F_raw, S, f_dom, pv_tot, pe_tot = extractor.extract_batch(X_id, desc=f"DSP {split:5s}")
+        F_raw, S, f_dom, pv_tot, pe_tot = extractor.extract_batch(
+            X_id, desc=f"DSP {split:5s}", progress=split != "test"
+        )
         assert np.all(np.isfinite(F_raw)) and np.all(np.isfinite(S)), f"NaN/Inf in {split}!"
         assert np.all(np.std(F_raw, axis=0) > 0), f"Zero-variance feature in {split}!"
         raw_splits[split] = (F_raw, S, y_id, meta_id, f_dom, X_id, pv_tot, pe_tot)
 
-    # Extract OOD Combined holdout (KB23, KB24, KB27)
-    X_ood = np.concatenate(ood_X_list, axis=0)
-    meta_ood = np.concatenate(ood_meta_list, axis=0)
+    # Extract OOD Combined holdout (KB23, KB24, KB27). No statistics of it are ever printed.
+    ood_path = os.path.join(proc_dir, "ood_combined.npz")
+    if ood_X_list:  # KB rows pooled out of the train/val/test npz
+        X_ood = np.concatenate(ood_X_list, axis=0)
+        meta_ood = np.concatenate(ood_meta_list, axis=0)
+        np.savez_compressed(ood_path, X=X_ood, y=np.full(len(X_ood), 3, dtype=np.int64), meta=meta_ood)
+    else:  # list-valued split: build_paderborn.py wrote it; it is a hashed input and is not rewritten
+        with np.load(ood_path, allow_pickle=False) as d:
+            X_ood, meta_ood = d["X"], d["meta"]
     y_ood = np.full(len(X_ood), 3, dtype=np.int64)
-    F_ood_raw, S_ood, f_dom_ood, _, _ = extractor.extract_batch(X_ood, desc="DSP ood  ")
+    F_ood_raw, S_ood, f_dom_ood, _, _ = extractor.extract_batch(X_ood, progress=False)
     assert np.all(np.isfinite(F_ood_raw)) and np.all(np.isfinite(S_ood)), "NaN/Inf in ood!"
-    np.savez_compressed(os.path.join(proc_dir, "ood_combined.npz"), X=X_ood, y=y_ood, meta=meta_ood)
 
     F_tr_raw, S_tr, y_tr, meta_tr, f_dom_tr, X_tr, pv_tr, pe_tr = raw_splits["train"]
 
@@ -305,10 +435,11 @@ def run_step2():
     assert scale_ok or ALLOW_DIAG_WARN, "Scale check failed!"
 
     expected_felec = np.array([60.0 if ":N09_" in str(m) else 100.0 for m in meta_tr], dtype=np.float32)
-    frac_supply_lock = float(np.mean(np.abs(f_dom_tr - expected_felec) <= 1.0))
+    supply_tol = float(cfg["dsp"].get("supply_tol_hz", 1.0))
+    frac_supply_lock = float(np.mean(np.abs(f_dom_tr - expected_felec) <= supply_tol))
     print(f"Supply freq check (train, 4-pole-pair PMSM): {frac_supply_lock * 100:.2f}% locked (60/100 Hz)")
     assert frac_supply_lock >= 0.95 or ALLOW_DIAG_WARN, "Supply-frequency check failed!"
-    print(f"Bearings per class (3-class train): {bearings_per_class} | OOD Combined windows: {len(X_ood)}")
+    print(f"Bearings per class (3-class train): {bearings_per_class}")
 
     # --- STANDARDIZATION (Fit strictly on 3-class train) ---
     mu = np.mean(F_tr_raw, axis=0, dtype=np.float32)
@@ -375,17 +506,6 @@ def run_step2():
         print(f"  LOBO {b}: median D^2={np.median(blk):6.1f} | p99={np.percentile(blk, 99):6.1f}")
     print(f"Provisional LOBO 99th-pct tau_ood_sq = {tau_ood_sq:.2f} (95% CI: [{ci_lo:.2f}, {ci_hi:.2f}])")
 
-    # Smoke tests on Val (K004 vs Outer/Inner) and OOD Combined (KB23/24/27)
-    F_va_std, _, y_va, _ = std_splits["val"]
-    diff_va = F_va_std[:, ood_idx].astype(np.float64) - lw.location_
-    dm2_val = np.einsum("ij,jk,ik->i", diff_va, lw.precision_, diff_va)
-    diff_ood = F_ood_std[:, ood_idx].astype(np.float64) - lw.location_
-    dm2_ood = np.einsum("ij,jk,ik->i", diff_ood, lw.precision_, diff_ood)
-
-    print(f"[SMOKE TEST - K004] Val Healthy FAR (D^2 > tau): {np.mean(dm2_val[y_va == 0] > tau_ood_sq)*100:.2f}%")
-    print(f"[SMOKE TEST - K004] Val OOD AUROC (Healthy vs OR/IR): {roc_auc_score((y_va != 0).astype(int), dm2_val):.4f}")
-    print(f"[OOD COMBINED - KB23/24/27] Flagged > tau: {np.mean(dm2_ood > tau_ood_sq)*100:.2f}% | median D^2={np.median(dm2_ood):.1f}")
-
     # --- BALANCED 3-FOLD BEARING-GROUPED CV ABLATION (L2 LogReg, in-fold z-scoring) ---
     groups = {
         "A (Vib Time)": list(range(0, 6)),
@@ -423,6 +543,19 @@ def run_step2():
             f"[{f1_str}] | Min-Class Recall: mean={np.mean(fold_min_rec):.4f}, worst={np.min(fold_min_rec):.4f}"
         )
 
+    if selection:  # data.py reads the expected cfg_hash of this build from here
+        with open(manifest_path, "w") as f:
+            json.dump({
+                "cfg_hash": cfg_hash,
+                "fs_target": cfg["dataset"]["fs_target"],
+                "win_len": cfg["dataset"]["win_len"],
+                "envelope_band_hz": list(selection["band"]),
+                "fold_band_diagnostic_hz": selection["fold_bands"],
+            }, f, indent=2)
+        print(f"\nBuild manifest written: {manifest_path} (cfg_hash={cfg_hash})")
+
 
 if __name__ == "__main__":
-    run_step2()
+    ap = argparse.ArgumentParser(description="Step 2 DSP features")
+    ap.add_argument("--profile", choices=["wideband"], default=None)
+    run_step2(ap.parse_args().profile)
