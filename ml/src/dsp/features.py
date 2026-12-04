@@ -1,4 +1,5 @@
 import argparse
+import copy
 import csv
 import os
 import hashlib
@@ -33,13 +34,28 @@ FEATURE_NAMES = [
 ]
 
 
+VARIANT_PROFILES = ("v1", "v2", "v3")  # train-only builds, never open test/ood npz
+
+
+def apply_profile(cfg: dict, profile: str = None) -> dict:
+    """Copy of cfg with `profiles.<profile>` (and the chain of profiles it `extends`) shallow-merged
+    over `dataset` and `dsp`, root profile first."""
+    cfg = copy.deepcopy(cfg)
+    chain = []
+    while profile:
+        chain.append(cfg["profiles"][profile])
+        profile = chain[-1].get("extends")
+    for prof in reversed(chain):
+        for block, override in prof.items():
+            if block != "extends":
+                cfg[block] = {**cfg[block], **override}
+    return cfg
+
+
 def load_config(path: str = CONFIG_PATH, profile: str = None) -> dict:
     """Config with `profiles.<profile>` shallow-merged over `dataset` and `dsp`."""
     with open(path, "r") as f:
-        cfg = yaml.safe_load(f)
-    if profile:
-        for block, override in cfg["profiles"][profile].items():
-            cfg[block] = {**cfg[block], **override}
+        cfg = apply_profile(yaml.safe_load(f), profile)
     if not cfg.get("dataset", {}).get("step1_verified", False):
         raise RuntimeError("Step 1 gate not verified! Set dataset.step1_verified: true in experiment.yaml.")
     return cfg
@@ -93,14 +109,36 @@ class DSPFeatureExtractor:
         self.hann_full = hann(self.win_len, sym=True).astype(np.float32)
         self.hann_trim = hann(self.win_len - self.trim, sym=True).astype(np.float32)
 
+        # Spectrum log: "log1p" (frozen 3.2 kHz arm) or "rel_floor" = log(p + eps*mean(p)), which is
+        # exactly gain-invariant after the per-window z-score (fix B1).
+        self.spec_log = self.dsp.get("spec_log", "log1p")
+        assert self.spec_log in ("log1p", "rel_floor"), self.spec_log
+        self.log_eps = np.float32(self.dsp.get("spec_log_eps", 1e-4))
+        # Envelope: "bandpass" (Butterworth BP -> |.| -> LPF) or "cpw" (cepstrum pre-whitening:
+        # phase-only spectrum, band-limited analytic signal, squared envelope). No band selection for cpw.
+        self.envelope = self.dsp.get("envelope", "bandpass")
+        assert self.envelope in ("bandpass", "cpw"), self.envelope
+        self.env_axis = self.dsp.get("env_axis", "hz")
+        assert self.env_axis in ("hz", "order"), self.env_axis
+        assert not (self.env_axis == "order" and self.envelope != "cpw"), "order axis is defined for cpw only"
+
         # Biquad IIR filters (float32 SOS saved for C++ dsps_biquad_f32 parity)
-        self.sos_bp = butter(
+        self.sos_bp = None if self.envelope == "cpw" else butter(
             self.dsp["bp_order"],
             [self.dsp["bp_low_hz"], self.dsp["bp_high_hz"]],
             btype="bandpass",
             fs=float(self.fs),
             output="sos",
         ).astype(np.float32)
+        if self.envelope == "cpw":
+            rfreqs = np.arange(self.win_len // 2 + 1) * (float(self.fs) / self.win_len)
+            lo, hi = self.dsp["cpw_band_hz"]
+            self.cpw_idx = np.flatnonzero((rfreqs >= lo) & (rfreqs <= hi))
+            assert len(self.cpw_idx) and self.cpw_idx[-1] < self.win_len // 2, "cpw band must lie below Nyquist"
+        if self.env_axis == "order":
+            self.pole_pairs = float(self.dsp["pole_pairs"])
+            self.orders = (np.arange(1, self.spec_bins + 1, dtype=np.float32)
+                           * np.float32(self.dsp["order_max"] / self.spec_bins))
 
         self.sos_lp = butter(
             self.dsp["env_lp_order"],
@@ -153,7 +191,11 @@ class DSPFeatureExtractor:
         return (re * re + im * im).astype(np.float32)
 
     def _norm_log_spec(self, p_bins: np.ndarray) -> np.ndarray:
-        s = np.log1p(p_bins).astype(np.float32)
+        if self.spec_log == "log1p":  # frozen arm: linear for p << 1, so S still carries absolute level
+            s = np.log1p(p_bins).astype(np.float32)
+        else:  # the floor scales with p, so gain becomes an additive constant that the z-score removes
+            floor = self.log_eps * np.mean(p_bins, dtype=np.float32) + np.float32(1e-30)
+            s = np.log(p_bins + floor).astype(np.float32)
         m = np.mean(s, dtype=np.float32)
         sd = np.sqrt(np.mean((s - m) ** 2, dtype=np.float32))
         return np.clip((s - m) / (sd + self.eps), -self.z_clip, self.z_clip).astype(np.float32)
@@ -183,17 +225,22 @@ class DSPFeatureExtractor:
         v_hf = np.sum(P_v[self.hf_mask], dtype=np.float32) / (P_v_tot + self.eps)
 
         # --- Group C: Vibration Envelope Spectrum ---
-        v_bp = sosfilt(self.sos_bp, v).astype(np.float32)
-        v_rect = np.abs(v_bp).astype(np.float32)
-        v_env_full = sosfilt(self.sos_lp, v_rect).astype(np.float32)
-        e = v_env_full[self.trim :]
-        e = e - np.mean(e, dtype=np.float32)
+        if self.envelope == "cpw":
+            e = self._cpw_squared_envelope(v)
+            e = e - np.mean(e, dtype=np.float32)
+            e_windowed = e * self.hann_full  # circular analytic signal: no IIR transient to trim
+        else:
+            v_bp = sosfilt(self.sos_bp, v).astype(np.float32)
+            v_rect = np.abs(v_bp).astype(np.float32)
+            v_env_full = sosfilt(self.sos_lp, v_rect).astype(np.float32)
+            e = v_env_full[self.trim :]
+            e = e - np.mean(e, dtype=np.float32)
+            e_windowed = np.zeros(self.win_len, dtype=np.float32)
+            e_windowed[: len(e)] = e * self.hann_trim
         e_std = np.sqrt(np.mean(e * e, dtype=np.float32))
         e_kurt = np.mean((e / (e_std + self.eps)) ** 4, dtype=np.float32)
 
-        e_padded = np.zeros(self.win_len, dtype=np.float32)
-        e_padded[: len(e)] = e * self.hann_trim
-        P_e = self._rfft_power(e_padded)
+        P_e = self._rfft_power(e_windowed)
         P_e_tot = np.sum(P_e, dtype=np.float32)
 
         e_ent = self._grouped_entropy(P_e[self.env_ent_mask])
@@ -208,9 +255,6 @@ class DSPFeatureExtractor:
              for i in range(self.spec_bins)],
             dtype=np.float32,
         )
-        env_128 = P_e[1 : 1 + self.spec_bins]  # Exact bins k=2..129 (6.25-403 Hz at 3.2k, 6.5-420 Hz at 13.3k)
-        spec_2x128 = np.stack([self._norm_log_spec(raw_128), self._norm_log_spec(env_128)], axis=0)
-
         # --- Group D: Motor Current MCSA ---
         c = c_raw - np.mean(c_raw, dtype=np.float32)
         c_rms = np.sqrt(np.mean(c * c, dtype=np.float32))
@@ -221,6 +265,16 @@ class DSPFeatureExtractor:
         search_idx = np.where(self.cur_search_mask)[0]
         dom_idx = search_idx[np.argmax(P_c[search_idx])]
         f_dom = self.freqs[dom_idx]
+
+        if self.env_axis == "order":
+            # Shaft speed = supply frequency / pole pairs (synchronous PMSM). On the device this is the
+            # VFD speed readout; here it is the current peak refined by parabolic interpolation.
+            f_dom_ref = self._refine_peak(P_c, dom_idx)
+            f_q = self.orders * (f_dom_ref / np.float32(self.pole_pairs))
+            env_128 = np.interp(f_q, self.freqs, P_e).astype(np.float32)  # linear interp, P_e[j] at freqs[j]
+        else:
+            env_128 = P_e[1 : 1 + self.spec_bins]  # Exact bins k=2..129 (6.25-403 Hz at 3.2k, 6.5-420 Hz at 13.3k)
+        spec_2x128 = np.stack([self._norm_log_spec(raw_128), self._norm_log_spec(env_128)], axis=0)
         fund_mask = np.abs(self.freqs - f_dom) <= np.float32(self.dsp["cur_fund_bw_hz"])
         c_nonfund = np.float32(1.0) - (np.sum(P_c[fund_mask], dtype=np.float32) / (P_c_tot + self.eps))
         c_ent = self._grouped_entropy(P_c)
@@ -231,7 +285,34 @@ class DSPFeatureExtractor:
             e_kurt, e_ent, e_low, e_mid, e_peak,
             c_rms, c_crest, c_nonfund, c_ent,
         ], dtype=np.float32)
+        if self.env_axis == "order":
+            f_dom = f_dom_ref
         return feats, spec_2x128, np.float32(f_dom), np.float32(P_v_tot), np.float32(P_e_tot)
+
+    def _cpw_squared_envelope(self, v: np.ndarray) -> np.ndarray:
+        """Cepstrum pre-whitening (X/|X|, i.e. zeroed real cepstrum except c0) band-limited to cpw_band_hz,
+        then the squared magnitude of the analytic signal. Gain-invariant; all-zero input -> zeros.
+        The spectrum is NOT Hann-tapered: whitening a tapered spectrum leaves the taper as a slow
+        modulation of the squared envelope that swamps the lowest envelope bins (seen on synthetic
+        impact trains); the Hann window is applied to the squared envelope instead.
+        Device cost: one N-point rFFT, N/2 divides, one N-point complex IFFT (+ the envelope rFFT)."""
+        V = np.fft.rfft(v.astype(np.float32)).astype(np.complex64)
+        mag = np.abs(V).astype(np.float32)
+        floor = np.float32(1e-6) * np.mean(mag, dtype=np.float32) + np.float32(1e-30)  # zero-division guard
+        Z = np.zeros(self.win_len, dtype=np.complex64)
+        Z[self.cpw_idx] = 2.0 * V[self.cpw_idx] / np.maximum(mag[self.cpw_idx], floor)
+        a = np.fft.ifft(Z).astype(np.complex64)
+        return (a.real * a.real + a.imag * a.imag).astype(np.float32)
+
+    def _refine_peak(self, P: np.ndarray, idx: int) -> np.float32:
+        """Parabolic interpolation of a spectral peak on log power (P[j] sits at self.freqs[j])."""
+        df = self.freqs[1] - self.freqs[0]
+        if idx <= 0 or idx >= len(P) - 1:
+            return self.freqs[idx]
+        a, b, c = np.log(P[idx - 1 : idx + 2].astype(np.float64) + 1e-30)
+        den = a - 2.0 * b + c
+        delta = 0.0 if den >= 0 else float(np.clip(0.5 * (a - c) / den, -0.5, 0.5))
+        return np.float32(self.freqs[idx] + delta * df)
 
     def extract_batch(self, X: np.ndarray, desc: str = "Extracting", progress: bool = True):
         N = X.shape[0]
@@ -555,7 +636,58 @@ def run_step2(profile: str = None, cfg: dict = None):
         print(f"\nBuild manifest written: {manifest_path} (cfg_hash={cfg_hash})")
 
 
+def run_variant(profile: str, cfg: dict = None, splits=("train",)) -> str:
+    """Train-only feature build of a pre-registered representation variant (V1-V3).
+
+    Reads windowed raw npz from `source_npz_dir` (read-only), never opens test or OOD npz, and writes
+    features_{split}.npz + build_manifest.json into `processed_dir`. Returns the cfg_hash.
+    """
+    cfg = cfg or load_config(profile=profile)
+    ds = cfg["dataset"]
+    proc_dir, src_dir = ds["processed_dir"], ds.get("source_npz_dir", ds["processed_dir"])
+    bad = set(splits) - {"train", "val"}
+    assert not bad, f"variant builds never touch {sorted(bad)}"
+    assert list(ds["hash_splits"]) == list(splits), "hash_splits must name exactly the built splits"
+    assert_not_frozen(proc_dir)
+    os.makedirs(proc_dir, exist_ok=True)
+    manifest_path = os.path.join(proc_dir, MANIFEST_NAME)
+    if os.path.exists(manifest_path):
+        os.remove(manifest_path)
+
+    extractor = DSPFeatureExtractor(cfg)
+    cfg_hash = compute_artifact_hash(cfg, src_dir, splits)
+    supply_tol = float(cfg["dsp"].get("supply_tol_hz", 1.0))
+    summary = {}
+    for split in splits:
+        with np.load(os.path.join(src_dir, f"{split}.npz"), allow_pickle=False) as d:
+            id_rows = d["y"] < 3
+            X, y, meta = d["X"][id_rows], d["y"][id_rows], d["meta"][id_rows]
+        F_raw, S, f_dom, _, _ = extractor.extract_batch(X, desc=f"{profile} {split}")
+        assert np.all(np.isfinite(F_raw)) and np.all(np.isfinite(S)), f"NaN/Inf in {split}!"
+        expected = np.array([60.0 if ":N09_" in str(m) else 100.0 for m in meta], dtype=np.float32)
+        lock = float(np.mean(np.abs(f_dom - expected) <= supply_tol))
+        if extractor.env_axis == "order":  # the order axis is only as good as the speed estimate
+            assert lock >= 0.95, f"supply lock {lock:.3f} < 0.95"
+        np.savez_compressed(
+            os.path.join(proc_dir, f"features_{split}.npz"),
+            F_raw=F_raw, S=S, y=y, meta=meta, f_dom=f_dom,
+            feature_names=np.array(FEATURE_NAMES), cfg_hash=cfg_hash,
+        )
+        summary[split] = {"windows": int(len(y)), "supply_lock": lock,
+                          "f_dom_abs_err_median_hz": float(np.median(np.abs(f_dom - expected)))}
+    with open(manifest_path, "w") as f:
+        json.dump({"cfg_hash": cfg_hash, "profile": profile, "source_npz_dir": src_dir,
+                   "fs_target": ds["fs_target"], "win_len": ds["win_len"],
+                   "spec_log": extractor.spec_log, "envelope": extractor.envelope,
+                   "env_axis": extractor.env_axis, "splits": summary}, f, indent=2)
+    print(f"{profile}: cfg_hash={cfg_hash} | " + " | ".join(
+        f"{s}: {v['windows']} windows, supply lock {v['supply_lock']:.4f}, "
+        f"median |f_dom - f_supply| {v['f_dom_abs_err_median_hz']:.3f} Hz" for s, v in summary.items()))
+    return cfg_hash
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Step 2 DSP features")
-    ap.add_argument("--profile", choices=["wideband"], default=None)
-    run_step2(ap.parse_args().profile)
+    ap.add_argument("--profile", choices=["wideband", *VARIANT_PROFILES], default=None)
+    prof = ap.parse_args().profile
+    run_variant(prof) if prof in VARIANT_PROFILES else run_step2(prof)

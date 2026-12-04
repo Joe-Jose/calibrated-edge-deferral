@@ -1,4 +1,5 @@
 """Slice 1/2 guards. Runs without data/: every npz and .mat used here is synthetic and lives in tmp dirs."""
+import json
 import sys
 from pathlib import Path
 
@@ -335,3 +336,167 @@ def test_gate_g0():
     assert gate_g0({"E1": bad, "E1-noRMS": good}, g0)[0] == "PASS"
     assert gate_g0({"E1": bad, "E1-noRMS": bad, "E0": good}, g0)[0] == "FAIL"  # E0 cannot pass the gate
     assert gate_g0({"E1": bad}, g0)[0] == "INCOMPLETE"
+
+
+# --- Audit fixes: B1 gain-invariant log, CPW envelope, order axis, B4 augmentation, frozen parity ---
+
+GOLDEN = D.ROOT / "data" / "processed" / "golden_vectors.npz"  # 20 frozen train windows, read-only
+
+
+def _window(win, fs, rng, f_cur=100.0, f_imp=90.0):
+    """Noise + a resonance excited f_imp times a second (vibration) and an f_cur supply sinusoid (current)."""
+    t = np.arange(win) / fs
+    tau = t % (1 / f_imp)
+    vib = 0.05 * rng.standard_normal(win) + 0.3 * np.exp(-tau * 1500) * np.sin(2 * np.pi * min(3500, fs / 4) * tau)
+    cur = np.sin(2 * np.pi * f_cur * t) + 0.01 * rng.standard_normal(win)
+    return np.stack([vib, cur]).astype(np.float32)
+
+
+def _extractor(profile=None):
+    cfg = F.load_config(str(D.CONFIG_PATH), profile=profile)
+    return F.DSPFeatureExtractor(cfg), cfg
+
+
+def test_variant_profiles_resolve():
+    base = F.load_config(str(D.CONFIG_PATH))
+    v1, v2, v3 = (F.load_config(str(D.CONFIG_PATH), profile=p) for p in ("v1", "v2", "v3"))
+    # V1 = the frozen 3.2 kHz recipe with ONLY the log changed
+    assert {k: v for k, v in v1["dsp"].items() if k not in ("spec_log", "spec_log_eps")} == base["dsp"]
+    assert v1["dataset"]["fs_target"] == base["dataset"]["fs_target"] == 3200
+    assert v1["dataset"]["source_npz_dir"] == base["dataset"]["processed_dir"] != v1["dataset"]["processed_dir"]
+    assert v2["dataset"]["win_len"] == 4096 and v2["dataset"]["source_npz_dir"] == "data/processed_13k3"
+    assert v2["dsp"]["envelope"] == "cpw" and v2["dsp"]["band_search"] is None and "env_axis" not in v2["dsp"]
+    assert v3["dsp"]["envelope"] == "cpw" and v3["dsp"]["env_axis"] == "order"
+    assert v3["dataset"]["source_npz_dir"] == "data/processed_13k3"
+    assert len({c["dataset"]["processed_dir"] for c in (base, v1, v2, v3)}) == 4
+    for c in (v1, v2, v3):
+        assert c["dataset"]["hash_splits"] == ["train"]
+    for arm in ("v1", "v2", "v3"):
+        assert D.arm_dataset(CFG, arm) == F.load_config(str(D.CONFIG_PATH), profile=arm)["dataset"]
+    assert (D.ARMS["v2"]["env_offset"], D.ARMS["v3"]["env_offset"]) == (2, 1)
+
+
+@pytest.mark.parametrize("profile", ["v1", "v2", "v3"])
+def test_variant_spectra_are_gain_invariant(profile):
+    ex, cfg = _extractor(profile)
+    w = _window(ex.win_len, float(ex.fs), np.random.default_rng(0))
+    S1 = ex.extract_one(w)[1]
+    assert np.all(np.isfinite(S1))
+    for g in (0.01, 100.0):
+        np.testing.assert_allclose(ex.extract_one(w * np.float32(g))[1], S1, atol=2e-4)
+
+
+def test_frozen_log1p_is_not_gain_invariant():
+    """Documents B1 on the frozen recipe, which stays unchanged."""
+    ex, _ = _extractor()
+    w = _window(ex.win_len, float(ex.fs), np.random.default_rng(0))
+    assert np.abs(ex.extract_one(w * np.float32(0.01))[1] - ex.extract_one(w)[1]).max() > 0.5
+
+
+@pytest.mark.parametrize("profile", ["v2", "v3"])
+def test_cpw_is_finite_on_degenerate_windows(profile):
+    ex, _ = _extractor(profile)
+    for w in (np.zeros((2, ex.win_len), np.float32), np.ones((2, ex.win_len), np.float32),
+              np.r_[[np.r_[1.0, np.zeros(ex.win_len - 1)]], np.zeros((1, ex.win_len))].astype(np.float32)):
+        feats, S, f_dom, _, _ = ex.extract_one(w)
+        assert np.all(np.isfinite(S)) and np.all(np.isfinite(feats)) and np.isfinite(f_dom)
+        assert np.abs(S).max() <= 6.0
+    env = ex._cpw_squared_envelope(np.zeros(ex.win_len, np.float32))
+    assert np.all(env == 0)
+
+
+def _impact_train(win, fs, rng, rate=90.0, slip=0.01, noise=0.05):
+    """3.3 kHz resonance excited at `rate` with 1% random slip between impacts, plus white noise."""
+    t = np.arange(win) / fs
+    v = noise * rng.standard_normal(win)
+    t0 = rng.uniform(0, 1 / rate)
+    while t0 < t[-1]:
+        m = t >= t0
+        v[m] += 0.3 * np.exp(-(t[m] - t0) * 1500) * np.sin(2 * np.pi * 3333 * (t[m] - t0))
+        t0 += (1 / rate) * (1 + slip * rng.standard_normal())
+    return np.stack([v, np.sin(2 * np.pi * 100 * t)]).astype(np.float32)
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_cpw_envelope_peaks_on_the_impact_rate_or_a_harmonic(seed):
+    """Whitening spreads the impact train over its harmonics; the peak must sit on one of them, and
+    never in the lowest bins (where a Hann-tapered whitening put it)."""
+    ex, _ = _extractor("v2")
+    S = ex.extract_one(_impact_train(ex.win_len, float(ex.fs), np.random.default_rng(seed)))[1]
+    f_peak = (np.argmax(S[1]) + 2) * float(ex.fs) / ex.win_len  # env channel index i = FFT bin i + 2
+    assert min(abs(f_peak - 90.0 * k) for k in range(1, 5)) < 5.0
+
+
+def test_order_axis_uses_refined_shaft_speed():
+    ex, _ = _extractor("v3")
+    w = _impact_train(ex.win_len, float(ex.fs), np.random.default_rng(2))  # 100 Hz supply -> 25 Hz shaft
+    _, S, f_dom, _, _ = ex.extract_one(w)
+    assert abs(f_dom - 100.0) < 0.3                  # 100 Hz lies between FFT bins; parabolic refinement
+    order_peak = (np.argmax(S[1]) + 1) * 16.0 / 128   # env index i = order (i + 1) * 0.125
+    assert min(abs(order_peak - 3.6 * k) for k in range(1, 5)) < 0.25  # 90 Hz / 25 Hz = 3.6 orders
+
+
+def test_variant_build_is_train_only(tmp_path):
+    """run_variant reads train.npz from source_npz_dir and never opens test/ood (garbage files here)."""
+    cfg = F.load_config(str(D.CONFIG_PATH), profile="v3")
+    src, proc = tmp_path / "src", tmp_path / "proc"
+    src.mkdir()
+    rng = np.random.default_rng(0)
+    X, y, meta = [], [], []
+    for label, b in split_bearings(cfg["splits"]["train"]):
+        for _ in range(2):
+            X.append(_window(4096, float(cfg["dataset"]["fs_target"]), rng))
+            y.append(label)
+            meta.append(f"{b}:N15_M07_F10_{b}_1.mat")
+    np.savez(src / "train.npz", X=np.stack(X), y=np.array(y), meta=np.array(meta))
+    for name in ("test.npz", "ood_combined.npz", "val.npz"):
+        (src / name).write_bytes(b"not an npz")
+    cfg["dataset"].update(processed_dir=str(proc), source_npz_dir=str(src))
+    h = F.run_variant("v3", cfg=cfg)
+    with np.load(proc / "features_train.npz") as z:
+        assert str(z["cfg_hash"]) == h and z["S"].shape == (18, 2, 128) and np.all(np.isfinite(z["S"]))
+    assert json.loads((proc / F.MANIFEST_NAME).read_text())["cfg_hash"] == h
+    with pytest.raises(AssertionError, match="never touch"):
+        F.run_variant("v3", cfg=cfg, splits=("train", "test"))
+
+
+def test_scale_jitter_touches_envelope_channel_only():
+    S = torch.randn(64, 2, 128)
+    aug = dict(CFG["phase1"]["augment"], freq_mask_p=0.0, noise_std=0.0)
+    out = D.augment_s(S, torch.Generator().manual_seed(0), aug, 6.0)
+    assert torch.equal(out[:, 0], S[:, 0].clamp(-6, 6))
+    assert not torch.allclose(out[:, 1], S[:, 1].clamp(-6, 6))
+
+
+@pytest.mark.parametrize("offset", [1, 2])
+def test_scale_jitter_scales_the_axis_value_with_offset(offset):
+    """On a ramp equal to the axis value (i + offset), jitter must give (i + offset) * scale exactly."""
+    ramp = (torch.arange(128, dtype=torch.float32) + offset).expand(8, 2, 128).clone()
+    aug = dict(CFG["phase1"]["augment"], freq_mask_p=0.0, noise_std=0.0)
+    out = D.augment_s(ramp, torch.Generator().manual_seed(3), aug, 1e9, env_offset=offset)
+    # index 0 reads offset*(scale-1) < 0 when scale < 1 and is clamped; the top end is clamped too
+    ratio = out[:, 1, 1:100] / ramp[:, 1, 1:100]
+    assert torch.allclose(ratio, ratio[:, :1].expand_as(ratio), atol=1e-5)
+    assert (ratio[:, 0] - 1).abs().max() <= 0.03 + 1e-6 and (ratio[:, 0] - 1).abs().max() > 0
+
+
+def test_frequency_masks_are_independent_per_channel():
+    aug = dict(CFG["phase1"]["augment"], freq_mask_p=1.0, noise_std=0.0, freq_scale_jitter=0.0)
+    out = D.augment_s(torch.ones(64, 2, 128), torch.Generator().manual_seed(0), aug, 6.0)
+    masked = out == 0
+    assert masked.any(-1).all()                          # every channel of every sample got a mask
+    assert (masked[:, 0] != masked[:, 1]).any(-1).float().mean() > 0.9
+
+
+@pytest.mark.skipif(not GOLDEN.exists(), reason="frozen golden vectors need data/ (Windows box only)")
+def test_frozen_golden_vector_parity():
+    """The default (frozen 3.2 kHz) extractor still reproduces the cdc1e23be589 golden vectors."""
+    ex, _ = _extractor()
+    with np.load(GOLDEN, allow_pickle=False) as g:
+        X, S, F_raw = g["X"], g["S"], g["F_raw"]
+        assert str(g["cfg_hash"]) == D.FROZEN_CFG_HASH
+        assert np.array_equal(g["sos_bp"], ex.sos_bp) and np.array_equal(g["raw_spec_edges"], ex.raw_spec_edges)
+    for i in range(len(X)):
+        feats, s = ex.extract_one(X[i])[:2]
+        np.testing.assert_allclose(s, S[i], rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(feats, F_raw[i], rtol=1e-5, atol=1e-6)

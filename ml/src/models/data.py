@@ -8,7 +8,7 @@ import torch
 import yaml
 from sklearn.model_selection import StratifiedGroupKFold
 
-from ml.src.dsp.features import FEATURE_NAMES, MANIFEST_NAME
+from ml.src.dsp.features import FEATURE_NAMES, MANIFEST_NAME, apply_profile
 
 ROOT = Path(__file__).resolve().parents[3]
 CONFIG_PATH = ROOT / "ml" / "configs" / "experiment.yaml"
@@ -17,9 +17,14 @@ LOADABLE_SPLITS = ("train", "val", "ood_combined")  # whitelist: `test` can neve
 OOD_TEST_BEARINGS = ("KB24", "KB27")                # locked, dropped at load time
 META_RE = re.compile(r"^(K[ABI]?\d+):[^:/\\]+\.mat$")  # "{bearing}:{file.mat}", no window index
 VIB_RMS = FEATURE_NAMES.index("vib_rms")
-ARMS = {  # sensor arms: build profile, default runs/ folder, label
-    "3k2": {"profile": None, "runs": "slice1", "label": "3.2 kHz"},
-    "13k3": {"profile": "wideband", "runs": "slice2_13k3", "label": "13.333 kHz"},
+# Sensor arms: build profile, default runs/ folder, label, and env_offset = axis position of S[:, 1, 0]
+# in units of its bin spacing (FFT bin k=2 for the Hz envelope; order 1 x 0.125 for the order axis).
+ARMS = {
+    "3k2": {"profile": None, "runs": "slice1", "label": "3.2 kHz", "env_offset": 2},
+    "13k3": {"profile": "wideband", "runs": "slice2_13k3", "label": "13.333 kHz", "env_offset": 2},
+    "v1": {"profile": "v1", "runs": "v1", "label": "V1 3.2 kHz log-fix", "env_offset": 2},
+    "v2": {"profile": "v2", "runs": "v2", "label": "V2 13.333 kHz CPW", "env_offset": 2},
+    "v3": {"profile": "v3", "runs": "v3", "label": "V3 13.333 kHz CPW order", "env_offset": 1},
 }
 
 
@@ -29,9 +34,8 @@ def load_cfg() -> dict:
 
 
 def arm_dataset(cfg: dict, arm: str) -> dict:
-    """The `dataset` block of an arm (its profile merged over the base block)."""
-    profile = ARMS[arm]["profile"]
-    return {**cfg["dataset"], **(cfg["profiles"][profile]["dataset"] if profile else {})}
+    """The `dataset` block of an arm (its profile chain merged over the base block)."""
+    return apply_profile(cfg, ARMS[arm]["profile"])["dataset"]
 
 
 def data_dir(arm: str, override=None) -> Path:
@@ -85,14 +89,18 @@ def load_split(name: str, proc_dir=None, arm: str = "3k2") -> dict:
         raise ValueError(f"load_split({name!r}) is forbidden; only {LOADABLE_SPLITS}. `test` is locked.")
     cfg = load_cfg()
     proc = data_dir(arm, proc_dir)
-    want_hash, win_len = expected_cfg_hash(arm, proc), arm_dataset(cfg, arm)["win_len"]
+    ds = arm_dataset(cfg, arm)
+    want_hash, win_len = expected_cfg_hash(arm, proc), ds["win_len"]
+    # Variant builds keep only features; their windowed raw npz is read (read-only) from the source build
+    own_dir = Path(proc).resolve() == (ROOT / ds["processed_dir"]).resolve()
+    raw_dir = ROOT / ds["source_npz_dir"] if own_dir and "source_npz_dir" in ds else proc
 
     with np.load(proc / f"features_{name}.npz", allow_pickle=False) as feat:
         cfg_hash = str(feat["cfg_hash"])
         S, F_raw, y, meta = feat["S"], feat["F_raw"], feat["y"], feat["meta"]
     assert cfg_hash == want_hash, f"features_{name}.npz has cfg_hash={cfg_hash}, arm {arm} expects {want_hash}"
 
-    with np.load(proc / f"{name}.npz", allow_pickle=False) as raw:
+    with np.load(raw_dir / f"{name}.npz", allow_pickle=False) as raw:
         y_raw, meta_raw = raw["y"], raw["meta"]
         # features.py builds train/val features from ID rows only (y < 3)
         id_rows = np.ones(len(y_raw), bool) if name == "ood_combined" else y_raw < 3
@@ -157,8 +165,15 @@ def fit_scaler(log_rms_train: np.ndarray) -> tuple:
     return float(log_rms_train.mean()), float(log_rms_train.std()) + 1e-7
 
 
-def augment_s(S: torch.Tensor, gen: torch.Generator, aug: dict, z_clip: float) -> torch.Tensor:
-    """Per sample: 1 frequency mask, frequency-axis scale jitter, additive noise, reclip. S: (B, 2, L)."""
+def augment_s(S: torch.Tensor, gen: torch.Generator, aug: dict, z_clip: float, env_offset: float = 2.0,
+              env_ch: int = 1) -> torch.Tensor:
+    """Per sample: 1 frequency mask per channel (independent: the channels have different axes),
+    scale jitter of the ENVELOPE channel only (speed changes move fault lines, not structural
+    resonances), additive noise, reclip. S: (B, C, L).
+
+    Scale jitter maps axis value u = (i + env_offset) * spacing to u * scale, i.e. output index i reads
+    input index (i + env_offset) * scale - env_offset.
+    """
     B, C, L = S.shape
     dev = S.device
 
@@ -166,17 +181,19 @@ def augment_s(S: torch.Tensor, gen: torch.Generator, aug: dict, z_clip: float) -
         return torch.rand(*shape, generator=gen, device=dev)
 
     pos = torch.arange(L, device=dev)
-    width = torch.randint(1, aug["freq_mask_max_bins"] + 1, (B, 1), generator=gen, device=dev)
-    start = (rand(B, 1) * (L - width + 1)).long()
-    mask = (pos >= start) & (pos < start + width) & (rand(B, 1) < aug["freq_mask_p"])
-    S = S.masked_fill(mask[:, None, :], 0.0)  # 0 = per-window mean of S
+    width = torch.randint(1, aug["freq_mask_max_bins"] + 1, (B, C, 1), generator=gen, device=dev)
+    start = (rand(B, C, 1) * (L - width + 1)).long()
+    mask = (pos >= start) & (pos < start + width) & (rand(B, C, 1) < aug["freq_mask_p"])
+    S = S.masked_fill(mask, 0.0)  # 0 = per-window mean of S
 
     scale = 1.0 + (2.0 * rand(B, 1) - 1.0) * aug["freq_scale_jitter"]
-    src = (pos * scale).clamp(0, L - 1)
+    src = ((pos + env_offset) * scale - env_offset).clamp(0, L - 1)
     lo = src.floor().long()
     hi = (lo + 1).clamp(max=L - 1)
-    w = (src - lo)[:, None, :]
-    S = S.gather(2, lo[:, None, :].expand(B, C, L)) * (1 - w) + S.gather(2, hi[:, None, :].expand(B, C, L)) * w
+    w = src - lo
+    env = S[:, env_ch]
+    env = env.gather(1, lo) * (1 - w) + env.gather(1, hi) * w
+    S = torch.cat([S[:, :env_ch], env[:, None], S[:, env_ch + 1 :]], dim=1)
 
     S = S + torch.randn(S.shape, generator=gen, device=dev) * aug["noise_std"]
     return S.clamp(-z_clip, z_clip)

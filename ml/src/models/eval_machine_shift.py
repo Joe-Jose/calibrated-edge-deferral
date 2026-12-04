@@ -18,7 +18,12 @@ from ml.src.models.edge import MODEL_NAMES
 from ml.src.models.train_cv import run_dir
 
 CLASS_NAMES = ("H", "OR", "IR")
-STATS = ("acc", "err_auroc", "cw_share", "lac_cov", "lac_size", "r_b", "r_target", "defer_rate")
+STATS = ("acc", "err_auroc", "cw_share", "lac_cov", "lac_size", "r_b", "r_target", "defer_rate",
+         "rb_ratio", "lac_nonsingleton")
+LEDGER = D.ROOT / "runs" / "hp_ledger.csv"
+LEDGER_COLS = ("arm", "model", "cfg_hash", "mf1_mean", "mf1_std", "worst_recall", "ens_mf1", "ens_ci_lo",
+               "ens_ci_hi", "brg_mf1", "brg_ci_lo", "brg_ci_hi", "mf1_fold0", "mf1_fold1", "mf1_fold2",
+               "gate_gm", "g0_status", "amp_agree", "amp_mf1", "input_probe", "bid_probe", "note")
 
 
 def load_runs(path: Path, folds: list, seeds: list, smoke: bool, model: str = "E1", cfg_hash: str = None) -> dict:
@@ -75,15 +80,20 @@ def bearing_stats(logits, y, cal_logits, cal_y, gm: dict) -> dict:
     theta = np.quantile(m_cal, gm["deferral_budget"])
     defer, defer_cal = m <= theta, m_cal <= theta
 
+    r_b, r_target = float(np.mean(err & ~defer)), float(np.mean(err_cal & ~defer_cal))
     return {
         "acc": float(np.mean(~err)),
         "err_auroc": auroc,
         "cw_share": cw,
         "lac_cov": float(np.mean(in_set[np.arange(len(y)), y])),
         "lac_size": float(in_set.sum(1).mean()),
-        "r_b": float(np.mean(err & ~defer)),
-        "r_target": float(np.mean(err_cal & ~defer_cal)),
+        "r_b": r_b,
+        "r_target": r_target,
         "defer_rate": float(np.mean(defer)),
+        # Readouts only (not part of the pre-registered verdict): realized risk relative to the cross-fit
+        # target, and the share of windows whose LAC set is not a singleton (= deferred by |set| != 1).
+        "rb_ratio": r_b / r_target if r_target > 0 else np.nan,
+        "lac_nonsingleton": float(np.mean(in_set.sum(1) != 1)),
     }
 
 
@@ -155,10 +165,21 @@ def oof_summary(runs: dict, folds: list, seeds: list) -> dict:
     win_cms = np.stack([confusion(y[brg == b], pred[brg == b]) for b in bearings])
     brg_cms = np.stack([confusion(np.array([label_of[b]]), np.array([majority(pred[brg == b])]))
                         for b in bearings])
+
+    # Shortcut diagnostics (written by train_cv since the audit; NaN for older runs)
+    def run_mean(fn):
+        vals = [fn(r) for r in runs.values()]
+        return float(np.mean(vals)) if all(v is not None for v in vals) else np.nan
+
+    has = lambda key: (lambda r: r[key] if key in r else None)
+    amp_agree = run_mean(lambda r: np.mean(r["amp_pred"] == r["logits"].argmax(1)) if "amp_pred" in r else None)
+    amp_mf1 = run_mean(lambda r: macro_f1(confusion(r["y"], r["amp_pred"])) if "amp_pred" in r else None)
     return {
         "win_pooled": np.array(win_pooled), "brg_level": np.array(brg_level),
         "pooled_worst": np.array(pooled_worst), "win_fold": win_fold, "worst_rec": worst_rec,
         "win_cms": win_cms, "brg_cms": brg_cms, "classes": classes,
+        "amp_agree": amp_agree, "amp_mf1": amp_mf1,
+        "input_probe": run_mean(has("input_probe")), "bid_probe": run_mean(has("probe")),
     }
 
 
@@ -183,13 +204,14 @@ def main(argv=None):
     ap.add_argument("--arm", choices=list(D.ARMS), default="3k2", help="sensor arm (dataset build)")
     ap.add_argument("--data-dir", default=None, help="override the arm's processed data folder")
     ap.add_argument("--out-dir", default=None, help="override the arm's runs/ folder")
+    ap.add_argument("--model", choices=MODEL_NAMES, default="E1", help="model whose OOF runs feed Gate G-M")
     args = ap.parse_args(argv)
 
     cfg = D.load_cfg()
     gm, seeds, folds = cfg["phase1"]["gate_gm"], cfg["phase1"]["seeds"], D.frozen_folds(cfg)
     path = run_dir(args.smoke, args.arm, args.out_dir)
     cfg_hash = "synthetic" if args.smoke else D.expected_cfg_hash(args.arm, D.data_dir(args.arm, args.data_dir))
-    runs = load_runs(path, folds, seeds, args.smoke, cfg_hash=cfg_hash)
+    runs = load_runs(path, folds, seeds, args.smoke, args.model, cfg_hash=cfg_hash)
 
     bearings = sorted(b for f in folds for b in f)
     fold_of = {b: k for k, f in enumerate(folds) for b in f}
@@ -217,12 +239,12 @@ def main(argv=None):
 
     tag = "SMOKE: synthetic data, numbers and verdict are meaningless" if args.smoke \
         else f"cfg_hash={cfg_hash}"
-    print(f"=== Gate G-M | E1 {D.ARMS[args.arm]['label']} | {tag} ===")
+    print(f"=== Gate G-M | {args.model} {D.ARMS[args.arm]['label']} | {tag} ===")
     print(f"Per held-out bearing, median over seeds {seeds}. Thresholds from the other two folds (same seed).")
     print(f"LAC alpha={gm['alpha']}; margin-deferral budget={gm['deferral_budget']:.0%}; "
           f"cw = share of errors above the calibration p{gm['confident_wrong_pct']} margin.")
     head = (f"{'bearing':8}{'cls':>4}{'fold':>5}{'n':>6}{'acc':>8}{'errAUROC':>9}{'cw':>8}{'LACcov':>8}"
-            f"{'size':>7}{'R_b':>8}{'target':>8}{'defer':>8}  flag")
+            f"{'size':>7}{'R_b':>8}{'target':>8}{'Rb/tgt':>8}{'defer':>8}{'|C|!=1':>8}  flag")
     print(head)
     for i, b in enumerate(bearings):
         flags = []
@@ -235,7 +257,9 @@ def main(argv=None):
         v = {name: col[name][i] for name in STATS}
         print(f"{b:8}{CLASS_NAMES[label_of[b]]:>4}{fold_of[b]:>5}{n_windows[b]:>6}{fmt(v['acc']):>8}"
               f"{fmt(v['err_auroc']):>9}{fmt(v['cw_share']):>8}{fmt(v['lac_cov']):>8}{v['lac_size']:>7.3f}"
-              f"{fmt(v['r_b']):>8}{fmt(v['r_target']):>8}{fmt(v['defer_rate']):>8}  {','.join(flags)}")
+              f"{fmt(v['r_b']):>8}{fmt(v['r_target']):>8}{fmt(v['rb_ratio']):>8}{fmt(v['defer_rate']):>8}"
+              f"{fmt(v['lac_nonsingleton']):>8}  {','.join(flags)}")
+    print("(Rb/tgt and |C|!=1 are readouts only; the verdict rule is unchanged: LAC cov and err-AUROC.)")
 
     # --- Macro-F1: per seed, then summarised; CI from seed-mean logits ---
     e1 = oof_summary(runs, folds, seeds)
@@ -245,17 +269,23 @@ def main(argv=None):
     for k in range(len(folds)):
         print(f"  fold {k} {folds[k]}: window MF1 {win_fold[:, k].mean():.4f} +/- {win_fold[:, k].std():.4f} "
               f"| worst-class recall {worst_rec[:, k].mean():.4f}")
+    brg_ci = None
     for label, per_seed, cms in (("Window-level ", e1["win_pooled"], e1["win_cms"]),
                                  ("Bearing-level", e1["brg_level"], e1["brg_cms"])):
         lo, hi = bootstrap_ci(cms, classes)
+        brg_ci = (macro_f1(cms.sum(0)), lo, hi)  # the last pass is the bearing-level one
         print(f"{label} Macro-F1 (pooled): {np.mean(per_seed):.4f} +/- {np.std(per_seed):.4f} over seeds | "
               f"seed-mean logits {macro_f1(cms.sum(0)):.4f}, bearing-bootstrap 95% CI [{lo:.4f}, {hi:.4f}]")
     print("  (bearing-level = majority vote per bearing, n=9 decisions)")
+    print(f"Shortcut diagnostics: amplitude-only agreement {fmt(e1['amp_agree'])} (amp-only MF1 "
+          f"{fmt(e1['amp_mf1'])}) | bearing probe input S {fmt(e1['input_probe'])} vs penultimate "
+          f"{fmt(e1['bid_probe'])}")
 
-    # The default 3.2 kHz run keeps its original CSV location; every other run writes into its own folder
-    legacy = args.arm == "3k2" and not args.smoke and not args.out_dir
+    # The default 3.2 kHz E1 run keeps its original CSV location; every other run writes into its own folder
+    legacy = args.arm == "3k2" and not args.smoke and not args.out_dir and args.model == "E1"
     csv_dir = D.ROOT / "runs" if legacy else path
-    out_csv = csv_dir / "gate_gm.csv"
+    suffix = "" if args.model == "E1" else f"_{args.model}"
+    out_csv = csv_dir / f"gate_gm{suffix}.csv"
     with open(out_csv, "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["bearing", "class", "fold", "n_windows", *STATS, "auroc_na_seeds", "failing", "verdict"])
@@ -269,14 +299,40 @@ def main(argv=None):
     print(f"GATE G-M VERDICT: {verdict}" + (" (SMOKE, meaningless)" if args.smoke else ""))
     print(f"Table written to {out_csv}")
 
-    report_g0(path, folds, seeds, args.smoke, cfg_hash, e1, cfg["phase1"]["gate_g0"], csv_dir / "gate_g0.csv")
+    g0_status = report_g0(path, folds, seeds, args.smoke, cfg_hash, e1, cfg["phase1"]["gate_g0"],
+                          csv_dir / f"gate_g0{suffix}.csv", args.model)
+    if not args.smoke:
+        write_ledger(args.arm, args.model, cfg_hash, e1, brg_ci, verdict, g0_status)
 
 
-def report_g0(path, folds, seeds, smoke, cfg_hash, e1_summary, g0, out_csv) -> None:
-    summaries = {"E1": e1_summary}
+def write_ledger(arm, model, cfg_hash, s, brg_ci, gm_verdict, g0_status, path=LEDGER) -> None:
+    """Upserts one row per (arm, model, cfg_hash) into runs/hp_ledger.csv."""
+    lo, hi = bootstrap_ci(s["win_cms"], s["classes"])
+    note = ("frozen reference" if arm in ("3k2", "13k3") else
+            "pre-registered representation variant; selection among V1-V3 is made on OOF -> selection-biased")
+    row = dict(zip(LEDGER_COLS, (
+        arm, model, cfg_hash, s["win_pooled"].mean(), s["win_pooled"].std(), s["pooled_worst"].mean(),
+        macro_f1(s["win_cms"].sum(0)), lo, hi, *brg_ci, *s["win_fold"].mean(axis=0), gm_verdict, g0_status,
+        s["amp_agree"], s["amp_mf1"], s["input_probe"], s["bid_probe"], note)))
+    rows = []
+    if path.exists():
+        with open(path, newline="") as f:
+            rows = [r for r in csv.DictReader(f)
+                    if (r["arm"], r["model"], r["cfg_hash"]) != (arm, model, cfg_hash)]
+    rows.append({k: (f"{v:.4f}" if isinstance(v, (float, np.floating)) else v) for k, v in row.items()})
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=LEDGER_COLS)
+        w.writeheader()
+        w.writerows(rows)
+    print(f"Ledger row written to {path}")
+
+
+def report_g0(path, folds, seeds, smoke, cfg_hash, e1_summary, g0, out_csv, primary: str = "E1") -> str:
+    """Prints the G0 table; returns the primary model's status (meets / below / reference)."""
+    summaries = {primary: e1_summary}
     skipped = []
     for model in MODEL_NAMES:
-        if model == "E1":
+        if model == primary:
             continue
         have = sum((path / f"{model}_f{k}_s{s}.npz").exists() for k in range(len(folds)) for s in seeds)
         if have == len(folds) * len(seeds):
@@ -296,7 +352,8 @@ def report_g0(path, folds, seeds, smoke, cfg_hash, e1_summary, g0, out_csv) -> N
         status = ("meets" if meets[model] else "below") if model in meets else "reference"
         ci = f"[{lo:.4f}, {hi:.4f}]"
         print(f"{model:10}{s['win_pooled'].mean():>8.4f}{s['win_pooled'].std():>8.4f}"
-              f"{s['pooled_worst'].mean():>10.4f}{ens:>8.4f}  {ci:20} {folds_txt:22} {status}")
+              f"{s['pooled_worst'].mean():>10.4f}{ens:>8.4f}  {ci:20} {folds_txt:22} {status}  "
+              f"ampAgree={fmt(s['amp_agree'])} inProbe={fmt(s['input_probe'])} bidProbe={fmt(s['bid_probe'])}")
         rows.append([model, s["win_pooled"].mean(), s["win_pooled"].std(), s["pooled_worst"].mean(),
                      ens, lo, hi, *s["win_fold"].mean(axis=0), status, verdict])
     print("(ensMF1 = Macro-F1 of seed-mean logits; its CI resamples bearings within class)")
@@ -309,6 +366,7 @@ def report_g0(path, folds, seeds, smoke, cfg_hash, e1_summary, g0, out_csv) -> N
                     *[f"mf1_fold{k}" for k in range(len(folds))], "status", "verdict"])
         w.writerows(rows)
     print(f"Table written to {out_csv}")
+    return ("meets" if meets[primary] else "below") if primary in meets else "reference"
 
 
 if __name__ == "__main__":

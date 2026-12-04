@@ -3,6 +3,7 @@ import argparse
 import math
 import sys
 import time
+import warnings
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
@@ -10,8 +11,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 import numpy as np
 import torch
 import torch.nn.functional as F
+from sklearn.exceptions import ConvergenceWarning
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import f1_score, recall_score
+
+warnings.filterwarnings("ignore", category=ConvergenceWarning)
 
 from ml.src.models import data as D
 from ml.src.models.edge import MODEL_NAMES, build_model, inspect_model
@@ -59,7 +63,21 @@ def bearing_probe(feats: np.ndarray, y: np.ndarray, bearing: np.ndarray, meta: n
     return float(np.mean(accs))
 
 
-def run_one(name, fold, seed, data, masks, cfg, device, smoke, out_dir, arm, cfg_hash) -> dict:
+def amplitude_baseline(log_rms: np.ndarray, y: np.ndarray, tr: np.ndarray, va: np.ndarray) -> np.ndarray:
+    """Shortcut diagnostic: predictions of a LogReg on z(log vib_rms) alone, fit on the fold's training
+    windows (in-fold z-score) and applied to its OOF windows."""
+    mu, sd = D.fit_scaler(log_rms[tr])
+    clf = LogisticRegression(max_iter=1000).fit(((log_rms[tr] - mu) / sd)[:, None], y[tr])
+    return clf.predict(((log_rms[va] - mu) / sd)[:, None])
+
+
+def input_probe(data: dict, tr: np.ndarray) -> float:
+    """bearing_probe on the flattened input S of the fold's training windows: the baseline that the
+    penultimate-feature probe has to be read against."""
+    return bearing_probe(data["S"][tr].reshape(len(tr), -1), data["y"][tr], data["bearing"][tr], data["meta"][tr])
+
+
+def run_one(name, fold, seed, data, masks, cfg, device, smoke, out_dir, arm, cfg_hash, in_probe=np.nan) -> dict:
     recipe, aug = cfg["phase1"]["recipe"], cfg["phase1"]["augment"]
     z_clip = float(cfg["dsp"]["z_clip"])
     epochs = 2 if smoke else recipe["epochs"]
@@ -112,7 +130,7 @@ def run_one(name, fold, seed, data, masks, cfg, device, smoke, out_dir, arm, cfg
             loss_sum, correct, seen = 0.0, 0, 0
             for i in range(steps_per_epoch):
                 idx = perm[i * bs : (i + 1) * bs]
-                S = D.augment_s(S_tr[idx], gen, aug, z_clip)
+                S = D.augment_s(S_tr[idx], gen, aug, z_clip, env_offset=D.ARMS[arm]["env_offset"])
                 z = (D.augment_log_rms(lr_tr[idx], gen, aug["log_rms_jitter"]) - mu) / sd
                 logits = model(S, z)
                 loss = F.cross_entropy(logits, y_tr[idx])
@@ -130,6 +148,7 @@ def run_one(name, fold, seed, data, masks, cfg, device, smoke, out_dir, arm, cfg
         tr_logits, tr_feats = infer(model, S_tr, (lr_tr - mu) / sd)
         logits, feats = infer(model, S_va, (lr_va - mu) / sd)
         y_va, pred = data["y"][va], logits.argmax(1)
+        amp_pred = amplitude_baseline(log_rms, data["y"], tr, va)
         res = {
             "fold": fold,
             "seed": seed,
@@ -138,11 +157,15 @@ def run_one(name, fold, seed, data, masks, cfg, device, smoke, out_dir, arm, cfg
             "mf1": float(f1_score(y_va, pred, labels=[0, 1, 2], average="macro", zero_division=0)),
             "recall": recall_score(y_va, pred, labels=[0, 1, 2], average=None, zero_division=0),
             "probe": bearing_probe(tr_feats, data["y"][tr], data["bearing"][tr], data["meta"][tr]),
+            "input_probe": float(in_probe),
+            "amp_mf1": float(f1_score(y_va, amp_pred, labels=[0, 1, 2], average="macro", zero_division=0)),
+            "amp_agree": float(np.mean(amp_pred == pred)),
         }
         log.write(
             f"train_acc={res['train_acc']:.4f} oof_acc={res['oof_acc']:.4f} gap={res['train_acc'] - res['oof_acc']:.4f} "
             f"oof_mf1={res['mf1']:.4f} recall[H,OR,IR]={np.round(res['recall'], 4).tolist()} "
-            f"bearing_probe={res['probe']:.4f} seconds={time.time() - t0:.1f}\n"
+            f"bearing_probe={res['probe']:.4f} input_probe={res['input_probe']:.4f} "
+            f"amp_only_mf1={res['amp_mf1']:.4f} amp_agree={res['amp_agree']:.4f} seconds={time.time() - t0:.1f}\n"
         )
 
     np.savez_compressed(
@@ -150,7 +173,8 @@ def run_one(name, fold, seed, data, masks, cfg, device, smoke, out_dir, arm, cfg
         logits=logits.astype(np.float32), features=feats.astype(np.float32), y=y_va,
         meta=data["meta"][va], bearing=data["bearing"][va], file_key=data["meta"][va],
         fold=fold, seed=seed, model=name, smoke=smoke,
-        cfg_hash=cfg_hash, arm=arm,
+        cfg_hash=cfg_hash, arm=arm, amp_pred=amp_pred.astype(np.int64),
+        train_acc=res["train_acc"], probe=res["probe"], input_probe=res["input_probe"],
     )
     # Last-epoch weights + this fold's log(vib_rms) scaler, for INT8 PTQ-sim and OOD scoring
     torch.save(
@@ -203,15 +227,19 @@ def main(argv=None):
           f"{'SMOKE (synthetic)' if args.smoke else 'cfg_hash=' + cfg_hash} | outputs: {out_dir}")
     for k, held in enumerate(folds):
         print(f"  fold {k} held out: {held}")
-    print(f"{'fold':>4} {'seed':>4} {'train_acc':>9} {'oof_acc':>8} {'oof_mf1':>8} {'worst_rec':>9} {'bid_probe':>9}")
+    print(f"{'fold':>4} {'seed':>4} {'train_acc':>9} {'oof_acc':>8} {'oof_mf1':>8} {'worst_rec':>9} "
+          f"{'bid_probe':>9} {'in_probe':>9} {'amp_mf1':>8} {'amp_agree':>9}")
 
     results = []
     for fold in sel_folds:
+        in_probe = input_probe(data, np.flatnonzero(masks[fold][0]))  # identical for every seed
         for seed in sel_seeds:
-            r = run_one(args.model, fold, seed, data, masks, cfg, device, args.smoke, out_dir, args.arm, cfg_hash)
+            r = run_one(args.model, fold, seed, data, masks, cfg, device, args.smoke, out_dir, args.arm,
+                        cfg_hash, in_probe)
             results.append(r)
             print(f"{fold:>4} {seed:>4} {r['train_acc']:>9.4f} {r['oof_acc']:>8.4f} {r['mf1']:>8.4f} "
-                  f"{r['recall'].min():>9.4f} {r['probe']:>9.4f}", flush=True)
+                  f"{r['recall'].min():>9.4f} {r['probe']:>9.4f} {r['input_probe']:>9.4f} "
+                  f"{r['amp_mf1']:>8.4f} {r['amp_agree']:>9.4f}", flush=True)
 
     print("\nPer fold, mean +/- std over seeds:")
     for fold in sel_folds:

@@ -86,6 +86,38 @@ profiles:
       raw_spec_max_bin: 1843 # raw channel pools k=1..1843 (<= 6000 Hz) into 128 bins
       supply_tol_hz: 2.0     # 60 Hz falls between bins 18 (58.6 Hz) and 19 (61.8 Hz)
 
+  # Pre-registered representation variants (audit 2026-12-04). Train split only: they never open
+  # test/ood npz. `source_npz_dir` = windowed raw npz read (read-only) from an earlier build.
+  # Selection among V1-V3 is made on OOF and is logged in runs/hp_ledger.csv as selection-biased.
+  v1:                        # 3.2 kHz, ONLY fix B1: gain-invariant log in the (2,128) spectra
+    dataset:
+      processed_dir: "data/processed_v1_3k2"
+      source_npz_dir: "data/processed"
+      hash_splits: ["train"]
+    dsp:
+      spec_log: "rel_floor"  # log(p + eps * mean(p)) instead of log1p(p)
+      spec_log_eps: 1.0e-4
+  v2:                        # 13.333 kHz, B1 fix + cepstrum pre-whitening (CPW) envelope, no band selection
+    extends: wideband
+    dataset:
+      processed_dir: "data/processed_v2_13k3_cpw"
+      source_npz_dir: "data/processed_13k3"
+      hash_splits: ["train"]
+    dsp:
+      band_search: null
+      spec_log: "rel_floor"
+      spec_log_eps: 1.0e-4
+      envelope: "cpw"        # squared envelope of the phase-only (whitened) spectrum; accelerometer only
+      cpw_band_hz: [500.0, 6000.0]
+  v3:                        # V2 + envelope channel on a shaft-order axis. REQUIRES shaft speed at run time
+    extends: v2              # (VFD readout); here estimated as f_dom / pole_pairs from phase current
+    dataset:
+      processed_dir: "data/processed_v3_13k3_cpw_order"
+    dsp:
+      env_axis: "order"
+      order_max: 16.0        # 128 bins over orders (0, 16], 0.125 order/bin
+      pole_pairs: 4
+
 # Phase 1 (docs/PHASE1_SPEC.md). Outside `dataset`/`dsp`, so cfg_hash is unaffected.
 phase1:
   # Held-out bearings per fold [Healthy, Outer, Inner]. Frozen from
