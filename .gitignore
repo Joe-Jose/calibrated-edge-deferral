@@ -33,3 +33,6 @@ Thumbs.db
 
 # --- Keep empty folder structure ---
 !**/.gitkeep
+
+# --- Training outputs ---
+runs/

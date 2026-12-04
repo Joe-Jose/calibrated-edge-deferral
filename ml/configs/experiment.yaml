@@ -3,7 +3,7 @@ dataset:
   processed_dir: "data/processed"
   fs_orig: 64000
   fs_target: 3200
-  step1_verified: true     # Confirmed: 3.2 kHz beat 16 kHz on SpecCNN (0.712 vs 0.663)
+  step1_verified: true     # Step 1 run. Its 3.2k-vs-16k SpecCNN comparison is confounded; 3.2 kHz is an ablation arm (PHASE1_SPEC sec 0)
   win_len: 1024            # 320 ms per window (3.125 Hz FFT resolution)
   train_stride: 512        # 50% overlap for training
   eval_stride: 1024        # Non-overlapping for val, test & OOD
@@ -59,3 +59,41 @@ dsp:
     - "cur_rms"
     - "cur_crest"
     - "cur_nonfund_ratio"
+
+# Phase 1 (docs/PHASE1_SPEC.md). Outside `dataset`/`dsp`, so cfg_hash is unaffected.
+phase1:
+  # Held-out bearings per fold [Healthy, Outer, Inner]. Frozen from
+  # StratifiedGroupKFold(n_splits=3, shuffle=False) on features_train.npz (cfg_hash=cdc1e23be589).
+  folds:
+    0: ["K001", "KA04", "KI16"]
+    1: ["K002", "KA16", "KI04"]
+    2: ["K003", "KA15", "KI14"]
+  seeds: [0, 1, 2]
+  ood_dev: ["KB23"]
+  ood_test: ["KB24", "KB27"]   # locked: same rules as `test`
+  recipe:                      # Edge models (sec 3): fixed schedule, last-epoch checkpoint
+    epochs: 40
+    warmup_epochs: 2
+    batch_size: 256
+    lr: 1.0e-3
+    weight_decay: 1.0e-4
+    dropout: 0.3
+  augment:                     # train batches only
+    freq_mask_max_bins: 8
+    freq_mask_p: 0.5
+    freq_scale_jitter: 0.03
+    noise_std: 0.1
+    log_rms_jitter: 0.2
+  gate_gm:                     # pre-registered (sec 6)
+    alpha: 0.10
+    deferral_budget: 0.20
+    confident_wrong_pct: 80
+    min_count_for_auroc: 10
+    confirmed_min_bearings: 2
+    confirmed_cov_below: 0.80
+    err_auroc_floor: 0.60
+    null_cov_tolerance: 0.05
+  cost_matrix:                 # C[true][pred], order [Healthy, Outer, Inner]; provisional (sec 4.5)
+    - [0, 1, 1]
+    - [10, 0, 2]
+    - [10, 2, 0]

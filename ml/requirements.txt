@@ -5,3 +5,4 @@ torch
 tensorflow
 scikit-learn
 matplotlib
+pytest
