@@ -34,7 +34,7 @@ FEATURE_NAMES = [
 ]
 
 
-VARIANT_PROFILES = ("v1", "v2", "v3")  # train-only builds, never open test/ood npz
+VARIANT_PROFILES = ("v1", "v2", "v3", "v2_6k67", "v2_3k2")  # train-only builds, never open test/ood npz
 
 
 def apply_profile(cfg: dict, profile: str = None) -> dict:

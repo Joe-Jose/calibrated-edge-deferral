@@ -25,6 +25,8 @@ ARMS = {
     "v1": {"profile": "v1", "runs": "v1", "label": "V1 3.2 kHz log-fix", "env_offset": 2},
     "v2": {"profile": "v2", "runs": "v2", "label": "V2 13.333 kHz CPW", "env_offset": 2},
     "v3": {"profile": "v3", "runs": "v3", "label": "V3 13.333 kHz CPW order", "env_offset": 1},
+    "v2_6k67": {"profile": "v2_6k67", "runs": "v2_6k67", "label": "V2 recipe 6.667 kHz CPW", "env_offset": 2},
+    "v2_3k2": {"profile": "v2_3k2", "runs": "v2_3k2", "label": "V2 recipe 3.2 kHz CPW", "env_offset": 2},
 }
 
 

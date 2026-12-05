@@ -2,6 +2,7 @@
 data/raw/
 data/processed/
 data/processed_13k3/
+data/processed_6k67/
 data/processed_v*/
 *.mat
 *.npz

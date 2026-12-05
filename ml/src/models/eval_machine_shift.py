@@ -309,6 +309,8 @@ def write_ledger(arm, model, cfg_hash, s, brg_ci, gm_verdict, g0_status, path=LE
     """Upserts one row per (arm, model, cfg_hash) into runs/hp_ledger.csv."""
     lo, hi = bootstrap_ci(s["win_cms"], s["classes"])
     note = ("frozen reference" if arm in ("3k2", "13k3") else
+            "Path B bandwidth-curve arm (spec sec 13), pre-registered, trained once, not selected"
+            if arm in ("v2_3k2", "v2_6k67") else
             "pre-registered representation variant; selection among V1-V3 is made on OOF -> selection-biased")
     row = dict(zip(LEDGER_COLS, (
         arm, model, cfg_hash, s["win_pooled"].mean(), s["win_pooled"].std(), s["pooled_worst"].mean(),

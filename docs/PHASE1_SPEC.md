@@ -662,3 +662,63 @@ R(0) = 0.3107 (0/1), 0.1079 (cost). TS-cost under-abstains at 30–50% (realized
 2. The CRC-CV pass on D is fragile: it hinges on fold 2 needing no abstention, which leaves KA15 and KI14 unprotected. This is the machine-level failure G-M predicted.
 3. The cost matrix ranks KA15's OR→IR errors as cheap (Rcost 0.259 vs R01 1.000), so cost-weighted CRC never abstains on KA15 (abstention 0.000).
 4. The non-softmax P-2 score is worse than random. On this Edge, distance in the penultimate space tracks bearing identity (memorized training bearings), not correctness.
+
+## 13. Path B: sensor-bandwidth curve + real INT8 export (pre-registered 2026-12-05, before any build or training)
+Pivot (user decision 2026-12-05): ECE capstone / IEEE Sensors-INDICON track. Claim under test: on unseen machines, sensor bandwidth and on-chip DSP matter more than a bigger Cloud model. G1 (§12) showed the Cloud gives **no significant gain** over the Edge on either arm (CIs include 0); it did not show the Edge beats the Cloud, and the write-up says so.
+
+### 13.1 Arms (E1-noRMS, same §3 recipe, same frozen folds and seeds; train split only)
+| Arm | Emulated sensor | Windows (build) | Edge features | Status before this run |
+|---|---|---|---|---|
+| `3k2` frozen | ADXL345, 3.2 kHz ODR | `data/processed` (`cdc1e23be589`), win 1024 | bandpass envelope, `log1p` | known: MF1 0.551 |
+| `v1` | ADXL345 | same | bandpass envelope, gain-invariant log | known: MF1 0.491 |
+| **`v2_3k2`** (matched control) | ADXL345 | same (read-only) | V2 recipe: raw 0–1.4 kHz (k ≤ 448), CPW 0.5–1.4 kHz | **blind** |
+| **`v2_6k67`** | LSM6DSO / ISM330DHCX class, 6.667 kHz ODR | new `midband_6k67`: `resample_poly(up=5, down=48)` → 6666.67 Hz, win 2048 (307.2 ms, 3.255 Hz bins), train stride 1024, eval stride 2048, trim 128 (19.2 ms); **train bearings only** (no val/test/OOD `.mat` read) | V2 recipe: raw 0–3.0 kHz (k ≤ 921), CPW 0.5–3.0 kHz, `hf_band_hz` [1000, 3000] | **blind** |
+| `v2` (locked) | IIS3DWB → 13.333 kHz | `data/processed_13k3`, win 4096 | V2 recipe: raw 0–6.0 kHz, CPW 0.5–6.0 kHz | known: MF1 0.679 |
+
+V2 recipe = gain-invariant log (`rel_floor`, eps 1e-4), unwindowed CPW squared envelope, 450 Hz LPF, envelope bins k = 2..129, accelerometer only, no kurtogram. Every CPW arm differs from V2 only in rate and the two band edges. The simulation isolates **bandwidth only**; it models no sensor noise floor, mechanical resonance or on-chip anti-alias/LPF chain. Each arm is trained once; no band, recipe or hyper-parameter is changed after its results are seen.
+
+### 13.2 Buy rule (approved 2026-12-05; evaluated once)
+Δ = mean over the 3 folds of [seed-mean per-fold window MF1 of `v2`] − [same for `v2_6k67`] (the G1 statistic). The paired bearing-bootstrap 95% CI of the seed-mean-logit pooled MF1 difference is reported but is not a criterion. G0 as in §7 (pooled MF1 ≥ 0.60 and seed-mean worst-class recall ≥ 0.35).
+
+| Outcome | Condition | Buy |
+|---|---|---|
+| A | `v2_6k67` passes G0 **and** Δ < 0.04 | 6.667 kHz SPI sensor (₹500–800) |
+| B | `v2_6k67` passes G0 **and** Δ ≥ 0.04 | IIS3DWB (₹4k import) |
+| C | `v2_6k67` fails G0 | IIS3DWB |
+
+Exhaustive and mutually exclusive; Δ < 0 (6.667 kHz better) falls in A. `v2_3k2` is descriptive (it separates bandwidth from recipe) and does not enter the rule.
+- **Already known (not blind):** `v2` per-fold MF1 0.7340 / 0.7246 / 0.4467 (mean 0.6351), so outcome B ⇔ `v2_6k67` fold mean ≤ 0.5951. `3k2`/`v1` rows are in §12. Nothing about `v2_6k67` or `v2_3k2` had been computed when this was written.
+- **Caveat carried into any purchase:** check the chosen part's datasheet −3 dB accelerometer bandwidth at 6.66 kHz ODR (the simulation assumes a flat response to 3 kHz).
+
+### 13.3 Real TFLite INT8 export (V2 fold 0, seed 0; `runs/v2/E1-noRMS_f0_s0.pt`)
+Route: native Keras rebuild in 2-D form (input (1, 128, 2) as H=1, W=128, C=2; `Conv2D(1×k, same)` with BN folded and ReLU fused, `MaxPool2D(1×2)`, `AvgPool2D(1×4)`, Flatten, Dense(3)); PyTorch weights copied; no new packages (TF 2.22 in the venv). Full-integer INT8 (int8 in/out), representative dataset = the fold-0 training windows (the same windows `ptq.calibrate()` uses). Parity windows = fold-0 held-out OOF windows (train split).
+Acceptance (fixed now): (1) FP32 Keras vs PyTorch max |Δlogit| < 1e-5, asserted before conversion; (2) TFLite INT8 vs `ptq.py` `Int8Edge`: argmax agreement ≥ 0.99, |Δ int8 logit| ≤ 2 LSB on ≥ 99% of windows, |ΔMF1| ≤ 0.005. A miss is reported, not tuned away. Bit-exactness is not expected (fixed-point requantization rounding; AVERAGE_POOL_2D keeps its input scale in TFLite, while `ptq.py` requantizes after AvgPool).
+
+### 13.4 Results (2026-12-05; `runs/report_bandwidth.log`, `runs/bandwidth_curve.csv`, `runs/v2_3k2/`, `runs/v2_6k67/`)
+Builds: `midband_6k67` read the 9 train bearings' `.mat` only → `data/processed_6k67/train.npz` (18026 windows); `v2_6k67` `33cc34c015fe` (supply lock 0.9990); `v2_3k2` `0cdc2495fb34` from the frozen `data/processed/train.npz` (sha256 unchanged; 17305 windows, supply lock 0.9991). Each arm trained once (9 runs). Test, `features_test`, KB24 and KB27 never opened; no val readout.
+
+| Arm | cfg_hash | MF1 (seed mean ± sd) | ensMF1 [bearing-bootstrap 95% CI] | worst-class recall | fold MF1 f0/f1/f2 | G0 | G-M | K002 | KA15 | KI04 | KI14 | KI16 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 3.2k frozen | `cdc1e23be589` | 0.5509 ± 0.0135 | 0.5518 [0.2873, 0.7864] | 0.3409 | 0.8996 / 0.3293 / 0.2825 | below | CONFIRMED | 0.233 | 0.000 | 0.098 | 0.210 | 0.711 |
+| 3.2k V1 | `ea58f362469e` | 0.4908 ± 0.0189 | 0.4890 [0.2658, 0.6795] | 0.1969 | 0.7682 / 0.3002 / 0.2749 | below | CONFIRMED | 0.257 | 0.000 | 0.017 | 0.186 | 0.387 |
+| **3.2k `v2_3k2`** | `0cdc2495fb34` | 0.5022 ± 0.0196 | 0.4963 [0.2679, 0.7048] | 0.1999 | 0.7861 / 0.3343 / 0.2580 | below | CONFIRMED | 0.299 | 0.000 | 0.022 | 0.145 | 0.430 |
+| **6.667k `v2_6k67`** | `33cc34c015fe` | 0.5137 ± 0.0103 | 0.5012 [0.2614, 0.6253] | 0.1517 | 0.6379 / 0.5382 / 0.2764 | below | CONFIRMED | 0.694 | 0.000 | 0.136 | 0.192 | 0.127 |
+| 13.333k V2 | `bde0c8c792c9` | 0.6785 ± 0.0256 | 0.6839 [0.4310, 0.8400] | 0.4499 | 0.7340 / 0.7246 / 0.4467 | meets | CONFIRMED | 0.954 | 0.000 | 0.327 | 0.665 | 0.358 |
+
+Per-bearing = window accuracy, mean over seeds (the §12 table used the median, hence small differences). Δ vs V2 (V2 − arm; per fold | mean | paired CI of pooled ensMF1): `v2_3k2` −0.0521 / +0.3903 / +0.1887 | +0.1756 | [+0.0259, +0.3583]; `v2_6k67` +0.0961 / +0.1864 / +0.1703 | **+0.1509** | [+0.1177, +0.2543].
+
+**Buy rule (§13.2): Outcome C → buy the IIS3DWB.** `v2_6k67` fails G0 (MF1 0.5137 < 0.60; worst-class recall 0.1517 < 0.35). Δ = +0.1509 ≥ 0.04 as well, so B's condition would also route to the IIS3DWB. (The G0 printout says INCOMPLETE only because E1 was not trained on these arms; the rule is defined on E1-noRMS.)
+
+**Reading:**
+1. With the recipe held fixed (CPW), 3.2 → 6.667 kHz gives no pooled gain (+0.012 MF1). Almost all of the gain comes from 6.667 → 13.333 kHz (+0.165). Every 6.667 kHz fold is below V2, and the paired CI excludes 0. The informative content sits in the 3–6 kHz band, which only the wideband arm sees. This agrees with `13k3` (raw channel to 6 kHz, envelope band 0.5–1.5 kHz) reaching 0.657.
+2. 6.667 kHz recovers Healthy (K002 0.694 vs 0.299 at 3.2k) but loses Inner-race recall (KI16 0.127; worst-class 0.152).
+3. At 3.2 kHz, CPW does not rescue the ADXL345 (0.502 vs the frozen bandpass 0.551). The ADXL345 conclusion does not depend on recipe.
+4. KA15 is 0.000 on every arm (fold-2 Outer). Bandwidth does not fix it.
+
+### 13.5 TFLite INT8 export (`ml/src/export/tflite_export.py`, `runs/export_tflite.log`, `runs/export_tflite.json`)
+V2 fold 0 seed 0, 12011 fold-train representative windows, 3126 fold-0 OOF parity windows; TF 2.22.0; TFLite reference kernels (`BUILTIN_REF`).
+- [1] FP32 Keras vs PyTorch max |Δlogit| 8.583e-06 (< 1e-5, PASS; max |logit| 13.84). FP64: 1.510e-14, so the residual is float32 round-off and the NCHW↔NHWC layout is exact.
+- [2] FlatBuffer **26 880 bytes** (sha256 `33d404f5…125c`). Ops in order: (CONV_2D → MAX_POOL_2D) ×3, CONV_2D, AVERAGE_POOL_2D, RESHAPE, FULLY_CONNECTED. Unique ops: {CONV_2D, MAX_POOL_2D, AVERAGE_POOL_2D, RESHAPE, FULLY_CONNECTED}; no QUANTIZE/DEQUANTIZE (int8 I/O). Weights per-channel (conv and FC).
+- I/O quantization is identical to `ptq.py`: input scale 0.0429176, zp 12; output scale 0.102191, zp −19.
+- vs `ptq.py`: argmax agreement 0.9987 (PASS); |Δq| ≤ 1 LSB on 100% of windows (0 LSB on 1845, 1 LSB on 1281; PASS); MF1 FP32 0.7247 / ptq 0.7206 / TFLite 0.7224, ΔMF1 +0.0018 (PASS).
+- Outputs: `firmware/models/edge_v2_f0s0.tflite` (gitignored), `firmware/include/edge_model_data.h` (scales, zero points, `MicroMutableOpResolver<5>` list), `firmware/src/edge_model_data.cc` (`alignas(16)` array, round-trip checked).

@@ -70,7 +70,10 @@ def build_dataset(profile: str = None, cfg: dict = None):
     if os.path.exists(manifest):
         os.remove(manifest)  # features built from the old npz are no longer valid
 
+    build_splits = ds.get("build_splits", list(cfg["splits"]))  # midband_6k67: train only
     for split_name, split_spec in cfg["splits"].items():
+        if split_name not in build_splits:
+            continue  # its .mat files are never read
         X_list, y_list, meta_list = [], [], []
         stride = ds["train_stride"] if split_name == "train" else ds["eval_stride"]
         locked = split_name in LOCKED_SPLITS
@@ -102,5 +105,5 @@ def build_dataset(profile: str = None, cfg: dict = None):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Paderborn .mat -> windowed npz")
-    ap.add_argument("--profile", choices=["wideband"], default=None)
+    ap.add_argument("--profile", choices=["wideband", "midband_6k67"], default=None)
     build_dataset(ap.parse_args().profile)

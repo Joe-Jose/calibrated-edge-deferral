@@ -118,6 +118,44 @@ profiles:
       order_max: 16.0        # 128 bins over orders (0, 16], 0.125 order/bin
       pole_pairs: 4
 
+  # Path B bandwidth curve (PHASE1_SPEC sec 13, pre-registered 2026-12-05). V2 recipe at each rate.
+  midband_6k67:              # LSM6DSO / ISM330DHCX class, 6.667 kHz ODR; windows of the 9 train bearings ONLY
+    dataset:
+      processed_dir: "data/processed_6k67"
+      fs_target: 6666.666666666667    # 64 kHz * 5 / 48
+      resample_up: 5
+      resample_down: 48
+      win_len: 2048          # 307.2 ms, 3.255 Hz FFT resolution (same as V2)
+      train_stride: 1024     # 50% overlap
+      eval_stride: 2048
+      build_splits: ["train"]  # build_paderborn reads no val/test/OOD .mat
+      hash_splits: ["train"]
+    dsp:
+      trim_samples: 128      # 19.2 ms
+      hf_band_hz: [1000.0, 3000.0]
+      raw_spec_max_bin: 921  # raw channel pools k=1..921 (<= 2998 Hz) into 128 bins
+      supply_tol_hz: 2.0
+  v2_6k67:                   # V2 recipe at 6.667 kHz
+    extends: midband_6k67
+    dataset:
+      processed_dir: "data/processed_v2_6k67_cpw"
+      source_npz_dir: "data/processed_6k67"
+    dsp:
+      spec_log: "rel_floor"
+      spec_log_eps: 1.0e-4
+      envelope: "cpw"
+      cpw_band_hz: [500.0, 3000.0]
+  v2_3k2:                    # V2 recipe at 3.2 kHz (matched control); reads the frozen windows read-only
+    dataset:
+      processed_dir: "data/processed_v2_3k2_cpw"
+      source_npz_dir: "data/processed"
+      hash_splits: ["train"]
+    dsp:
+      spec_log: "rel_floor"
+      spec_log_eps: 1.0e-4
+      envelope: "cpw"
+      cpw_band_hz: [500.0, 1400.0]  # raw channel keeps the default k=1..448 (<= 1400 Hz)
+
 # Phase 1 (docs/PHASE1_SPEC.md). Outside `dataset`/`dsp`, so cfg_hash is unaffected.
 phase1:
   # Held-out bearings per fold [Healthy, Outer, Inner]. Frozen from
