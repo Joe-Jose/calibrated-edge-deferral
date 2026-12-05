@@ -1,0 +1,7 @@
+# Overlay for the physical ESP32-S3 N16R8 board (applied after sdkconfig.defaults):
+# console + HIL protocol on native USB-Serial/JTAG, Octal PSRAM enabled (not used by the hot path).
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y

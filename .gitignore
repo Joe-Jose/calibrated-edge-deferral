@@ -39,3 +39,12 @@ Thumbs.db
 
 # --- Training outputs ---
 runs/
+
+# --- ESP-IDF firmware ---
+firmware/build*/
+firmware/managed_components/
+firmware/sdkconfig
+firmware/sdkconfig.hw
+firmware/sdkconfig.qemu
+firmware/sdkconfig.old
+firmware/main/golden_selftest_data.h

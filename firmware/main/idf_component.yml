@@ -1,0 +1,4 @@
+dependencies:
+  idf: ">=5.5"
+  espressif/esp-dsp: "^1.8.2"
+  espressif/esp-tflite-micro: "^1.4.3"
