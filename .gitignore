@@ -49,3 +49,5 @@ firmware/sdkconfig.qemu
 firmware/sdkconfig.old
 firmware/main/golden_selftest_data.h
 firmware/main/decim_selftest_data.h
+
+data/rig/
