@@ -1,0 +1,58 @@
+menu "Sentinel"
+
+config SENTINEL_HW
+    bool "Sentinel hardware drivers (physical board only)"
+    default n
+    help
+        Compiles drv_* and sn_rig. Set by sdkconfig.defaults.hw; never in the QEMU build.
+
+config SENTINEL_STREAM
+    bool "Recording mode: stream raw ADXL345 / ACS712 / INMP441 over USB (replaces HIL serving)"
+    depends on SENTINEL_HW
+    default n
+    help
+        Set by sdkconfig.defaults.stream. Boot self-tests still run first.
+
+menu "Sentinel pin map (M1)"
+    depends on SENTINEL_HW
+    config SN_PIN_ADXL_CS
+        int "ADXL345 CS"
+        default 15
+    config SN_PIN_ADXL_SCLK
+        int "ADXL345 SCL/SCLK"
+        default 16
+    config SN_PIN_ADXL_MOSI
+        int "ADXL345 SDA/SDI"
+        default 17
+    config SN_PIN_ADXL_MISO
+        int "ADXL345 SDO"
+        default 18
+    config SN_PIN_ADXL_INT1
+        int "ADXL345 INT1"
+        default 21
+    config SN_PIN_ACS712
+        int "ACS712 OUT (via divider), ADC1 GPIO 1-10"
+        default 1
+    config SN_PIN_I2S_BCLK
+        int "INMP441 SCK"
+        default 40
+    config SN_PIN_I2S_WS
+        int "INMP441 WS"
+        default 41
+    config SN_PIN_I2S_DIN
+        int "INMP441 SD"
+        default 42
+endmenu
+
+config SN_ACS712_FS_HZ
+    int "ACS712 ADC sample rate (Hz), plan fs_i (dev)"
+    depends on SENTINEL_HW
+    range 611 83333
+    default 10000
+
+config SN_INMP441_FS_HZ
+    int "INMP441 sample rate (Hz), plan 16 kHz (dev)"
+    depends on SENTINEL_HW
+    default 16000
+
+endmenu

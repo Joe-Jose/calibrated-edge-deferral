@@ -5,3 +5,5 @@ CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MODE_OCT=y
 CONFIG_SPIRAM_SPEED_80M=y
+# Sentinel hardware drivers (drv_*, sn_rig); HIL serving stays the default boot mode.
+CONFIG_SENTINEL_HW=y

@@ -1,0 +1,5 @@
+set(srcs "")
+if(CONFIG_SENTINEL_HW)
+    set(srcs "drv_acs712.c")
+endif()
+idf_component_register(SRCS ${srcs} INCLUDE_DIRS "include" REQUIRES esp_adc)

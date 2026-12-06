@@ -45,6 +45,13 @@ firmware/build*/
 firmware/managed_components/
 firmware/sdkconfig
 firmware/sdkconfig.hw
+firmware/sdkconfig.stream
 firmware/sdkconfig.qemu
 firmware/sdkconfig.old
 firmware/main/golden_selftest_data.h
+firmware/main/decim_selftest_data.h
+
+data/rig/
+
+# --- Sentinel secrets ---
+sentinel/basestation/broker/passwd

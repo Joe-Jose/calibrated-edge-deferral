@@ -1,0 +1,3 @@
+# Sentinel base station. numpy, scipy, pyyaml, pyserial and matplotlib are already in the project venv.
+paho-mqtt>=2.0      # MQTT source/publisher (sentinel.rig.sources --mqtt, sentinel.rig.synth --mqtt)
+# M3: dash, plotly, jsonschema

@@ -722,3 +722,259 @@ V2 fold 0 seed 0, 12011 fold-train representative windows, 3126 fold-0 OOF parit
 - I/O quantization is identical to `ptq.py`: input scale 0.0429176, zp 12; output scale 0.102191, zp −19.
 - vs `ptq.py`: argmax agreement 0.9987 (PASS); |Δq| ≤ 1 LSB on 100% of windows (0 LSB on 1845, 1 LSB on 1281; PASS); MF1 FP32 0.7247 / ptq 0.7206 / TFLite 0.7224, ΔMF1 +0.0018 (PASS).
 - Outputs: `firmware/models/edge_v2_f0s0.tflite` (gitignored), `firmware/include/edge_model_data.h` (scales, zero points, `MicroMutableOpResolver<5>` list), `firmware/src/edge_model_data.cc` (`alignas(16)` array, round-trip checked).
+
+## 14. Hardware phase "Fault or Fixture?", classical baseline, decimation parity (pre-registered 2026-12-05, before any rig data and before §14.4 or §14.5 were computed)
+**User decisions (2026-12-05):**
+1. **Claim locked.** PU stays closed: the P1-C terminal rule stays in force (no new abstention scores, thresholds or levers on PU). VLM, OTA, the GPU analyst, ESP-NOW and physics-disagreement deferral are dropped. The hardware story is the before/after KP08 rig (§14.1), with the 0-LSB Paderborn HIL (Mode A) as the guaranteed silicon baseline.
+2. **One PU exception:** one frozen classical envelope baseline row for the bandwidth table (§14.4).
+3. **No PPK2-class meter:** energy claims are limited to the INA219 active-phase protocol (§14.3).
+
+Hardware on hand: not stated when this was written (TBD). Nothing in §14.1 or §14.3 has been built.
+
+> **Status (2026-12-05, added after §14.4/§14.5 ran; the pre-registered text below is unchanged):**
+> - §14.1 and §14.3 are **SUPERSEDED** by `docs/PHASE2_STETHOSCOPE.md` ("Plug-and-Learn Machine Stethoscope"; user decision 2026-12-05). The remount study felt too much like a lab-control study for the capstone demo. No rig data was ever collected under §14.1, and its outcomes I–III were never evaluated.
+> - §14.2, §14.4 and §14.5 stand. Their results are in §14.6.
+> - Hardware on hand at that date: ESP32-S3 N16R8, ADXL345, INA219. IIS3DWB not yet ordered; no rig.
+Why PU is not used for a physics witness (adversarial review, 2026-12-05): such a test would be post-hoc on the same 9 bearings (within-bearing error-AUROC is undefined on KA15 and K003, so the effective n is about 3), and PU's 6203 fault lines cannot be resolved from shaft harmonics (§14.2).
+
+### 14.1 "Fault or Fixture?" rig protocol (no rig exists yet)
+> **SUPERSEDED 2026-12-05** by `docs/PHASE2_STETHOSCOPE.md`. Kept as the historical record; never run.
+
+**Question:** PU nests class in bearing, so it cannot show whether a model responds to the fault or to the machine (bearing-ID probe 0.99). On the rig the same bearing is measured before and after damage, and remounted, so defect and assembly effects can be separated.
+
+**Hardware:**
+- DC motor (PWM speed control), flexible coupling, 8 mm shaft.
+- KP08 test block in a fixed position.
+- Fixed radial load near the test block (mass or lever). The magnitude is recorded at commissioning, then frozen.
+- IIS3DWB (STEVAL-MKI208V1K) bonded with epoxy or a stud to the test-block housing, on the radial axis in the load direction.
+- ADXL345 bonded beside it, on the same axis.
+- IR tachometer on the shaft.
+
+Both sensors stay bonded to the housing for the life of the block. A remount therefore changes the block / shaft / base interface, not the sensor bond.
+
+**Blocks:** at least 5 KP08: B1–B3 (seeded), C (sham), G (sacrificed to measure ball count, ball diameter and pitch diameter). Spares recommended.
+
+**Design per block (B1–B3 and C):**
+1. **Before:** 3 remounts × 2 speeds.
+2. **Intervention.** B1–B3: remove the seal, cut one outer-race notch with a diamond burr (width and depth recorded by photo and caliper/microscope), clean, regrease, refit the seal. C: the same steps without the cut (sham).
+3. **After:** install with the notch centred in the load zone, then 3 remounts × 2 speeds.
+
+**Procedures:**
+- **Remount:** unbolt the block, release the set screws, slide it off the shaft, refit, re-torque, re-apply the load.
+- **Speeds:** 2 PWM set points chosen at commissioning (measured by the tachometer), then frozen.
+- **Recording:** per mount × speed, at least 60 s of steady state after at least 30 s of settling. IIS3DWB and ADXL345 record simultaneously; the tachometer is logged. Speed order within a mount is random (seed recorded).
+
+**Commissioning acceptance** (healthy data only, before any intervention):
+- tachometer speed stable within ±1% over a recording;
+- the IIS3DWB healthy spectrum shows content above its noise floor up to 6 kHz;
+- a motor-only reference (coupling disconnected) recorded once per speed, to identify motor lines.
+
+If commissioning fails, the rig is fixed first. Commissioning data never includes an intervention.
+
+**Representations** (frozen now; per non-overlapping 307 ms window):
+
+| ID | Representation |
+|---|---|
+| R1 | IIS3DWB raw-spectrum channel S[0] (V2 recipe, 13.333 kHz after the §14.5 decimator) |
+| R2 | IIS3DWB CPW envelope channel S[1] (V2 recipe) |
+| R3 | ADXL345 at 3.2 kHz, CPW envelope channel (`v2_3k2` recipe) |
+| R4 | IIS3DWB decimated in software to 3.2 kHz, `v2_3k2` recipe, CPW envelope channel (simulated cheap sensor; R4 vs R3 = sim-to-real check) |
+| R5 | deployed fold-0 INT8 CNN logits (dequantized) on R1 + R2 (PU-trained, uncalibrated on the rig) |
+| R6 | §14.4 rule scores (s_OR, s_IR) with KP08 geometry and tachometer speed, **only if** the KP08 resolvability check (§14.2) passes at both rig speeds |
+
+**Statistic** (per representation R, block b, speed v):
+- μ_{s,r} = mean feature vector over the windows of state s ∈ {before, after} and remount r ∈ {1, 2, 3}.
+- d(a, b) = RMS over vector elements of (a − b).
+- Between-state distance B = mean of d(μ_after,r, μ_before,r') over the 9 (r, r') pairs.
+- Remount spread W = mean of d(μ_s,r, μ_s,r') over the 6 within-state pairs.
+- Contrast ratio CR = B / W.
+- Window noise SE = (RMS over elements of the within-mount window SD) × sqrt(2 / n_windows), median over the 6 mounts.
+
+R **sees the fault** iff CR ≥ 2.0 for all three seeded blocks at both speeds **and** CR < 2.0 for the sham block C at both speeds.
+
+**Outcomes** (exhaustive and mutually exclusive):
+
+| Outcome | Condition | Reading |
+|---|---|---|
+| I | R2 sees the fault **and** median CR(R2) over the 6 seeded block × speed cells > median CR(R1) **and** > median CR(R3) | "Fault, not fixture": wideband CPW tracks the defect beyond assembly variation, better than the raw spectrum and the 3.2 kHz sensor |
+| I-b (Not met) | at least one representation sees the fault, but condition I fails | report which representations see it; no CPW or bandwidth claim |
+| II | no representation sees the fault, **and** for at least one representation B > 3·SE in every seeded cell | "Fixture dominates": the defect is measurable but smaller than remount variation |
+| III | no representation sees the fault, **and** no representation has B > 3·SE in every seeded cell | rig or seeding failure, reported; the demo falls back to Mode A + Path B |
+
+R4 vs R3, R5 and R6 are reported per cell. They enter the outcomes only through "at least one representation" in I-b and II.
+The analysis code is written and frozen before the first intervention and run once. Terminal rule: after the first after-state recording, no new representation, statistic or threshold without the user's approval.
+
+### 14.2 Line-resolvability paper check (`ml/src/dsp/bearing_physics.py`, `runs/line_resolvability.log`)
+**Rule:** a fault fundamental is resolvable iff its gap to the nearest interferer exceeds slip × frequency (slip bound 2%, applied to both lines when the interferer is a fault line) plus the Hann main-lobe half width (2 bins). Interferers are the shaft harmonics up to 420 Hz (on PU's synchronous PMSM the supply lines 4·f_r and 8·f_r are also shaft harmonics) and the other fault family's harmonics 1–3.
+
+**PU 6203** (8 balls, d 6.75 mm, D 28.55 mm, 0°; **[NOT IN REPO, verify]**): BPFO = 3.0543·f_r, BPFI = 4.9457·f_r.
+- Nearest interferers: 3·f_r and 5·f_r, at 0.81 Hz (900 rpm) and 1.36 Hz (1500 rpm).
+- Separation needed: 7.43–8.98 Hz with 307 ms windows, and still 0.92–2.47 Hz with an infinite record. Slip alone exceeds the gap.
+- **Verdict: FAIL in 0/8 speed × record cases** (records 0.307 / 1.536 / 4 s / ∞).
+- Speed-blind aliasing: BPFI at 900 rpm (74.19 Hz) and BPFO at 1500 rpm (76.36 Hz) are 0.67 V2 bins apart.
+
+**Consequences:**
+- No physics witness on PU.
+- The §14.4 baseline still runs as the approved reviewer baseline, with this confound disclosed in advance.
+- KP08: TBD until block G is measured. R6 runs only if the check passes at both rig speeds.
+
+### 14.3 Energy protocol (INA219, active phase only)
+> **SUPERSEDED 2026-12-05** by `docs/PHASE2_STETHOSCOPE.md` §7. That section keeps this scope: INA219 active-phase averages only; no sleep, Wi-Fi or battery-life claims.
+
+**Instrument:**
+- INA219, 12-bit, 0.1 Ω shunt, ±320 mV PGA: LSB 10 µV = 100 µA; range ±3.2 A.
+- Placed on the 3V3 rail into the ESP32-S3 board, after its regulator.
+- Logger: a second MCU or USB-I²C bridge sampling shunt and bus continuously. If none is available, the DUT reads the INA219 itself, only between loops (disclosed).
+
+**Method:**
+- The DUT runs N ≥ 1000 back-to-back repetitions of one stage with a GPIO marker high. Stages:
+  - (a) ÷2 decimation of one window
+  - (b) CPW DSP
+  - (c) CNN
+  - (d) DSP + CNN
+  - (e) full window pipeline from int16 samples
+- Idle baseline: same clock (240 MHz), task blocked, same marker protocol.
+- E_stage = (P_loop − P_idle) × t_stage, where t_stage = loop time / N from `esp_timer`.
+- At least 5 repeats; report mean ± SD, and P_loop.
+
+**Claimed:**
+- incremental active-phase energy (mJ) and power per stage at 240 MHz;
+- real latency (median and p95 over at least 1000 windows).
+
+**Not claimed:** deep-sleep current, Wi-Fi association or TX energy, sub-millisecond transients, battery life. Any projection is labeled as one and cites its datasheet source.
+
+**Resolution:** the 100 µA LSB is ≤ 0.25% of an active current ≥ 40 mA. Loops of 1000 repetitions make the ~1.06 ms bus+shunt conversion time irrelevant.
+
+### 14.4 Frozen classical envelope baseline (the one approved PU exception; `ml/src/models/eval_classical.py`)
+**Input:**
+- The CPW envelope channel S[:, 1] of each arm, which is exactly what the Edge CNN sees: a per-window z-scored, gain-invariant log squared-envelope spectrum. Element i sits at f_i = (i + 2)·fs/N.
+- Arms: `v2` (13.333 kHz, primary), `v2_6k67` and `v2_3k2` (descriptive).
+- Speed from the operating condition in the file name: N09 → 15 Hz, N15 → 25 Hz (nominal; synchronous motor).
+- Geometry: PU 6203 (§14.2).
+
+**Rule** (every constant fixed now):
+1. Peak height: h_i = S_i − median(S_{i−8..i+8}), with the median window clipped at the ends.
+2. For c ∈ {OR: BPFO, IR: BPFI} and harmonics m = 1..3: g_{c,m} = max h_i over the bins with |f_i − m·F_c| ≤ max(0.02·m·F_c, Δf/2).
+3. s_c = mean over m of g_{c,m}.
+4. Predict Healthy if max(s_OR, s_IR) < τ; otherwise Outer if s_OR ≥ s_IR, else Inner.
+5. τ is the only fitted constant. Per fold, it is the value in {0.00, 0.05, …, 3.00} that maximises pooled window Macro-F1 on the fold's 6 training bearings (non-overlapping windows); ties go to the smallest τ. Held-out bearings are never used to fit anything.
+
+**Evaluation:**
+- Each fold's 3 held-out bearings, on the same non-overlapping OOF windows as the E1-noRMS runs (asserted by meta equality).
+- Deterministic: one run, no seeds.
+- Metrics as in Table 1: pooled MF1, worst-class recall, fold MF1, per-bearing accuracy, bearing-level MF1, bearing-bootstrap 95% CI.
+
+**Statistic (13.333 kHz row):** Δ = mean over folds of [V2 E1-noRMS seed-mean fold MF1 − classical fold MF1], with a paired bearing-bootstrap 95% CI of [V2 seed-mean-logit pooled MF1 − classical pooled MF1].
+
+| Outcome | Condition | Reading |
+|---|---|---|
+| A | Δ ≥ 0.04 and CI lower bound > 0 | the CNN adds value over the frozen rule |
+| B | Δ < 0.04 | the rule ties or beats the CNN (the headline must say so) |
+| C | Δ ≥ 0.04 and CI lower bound ≤ 0 | inconclusive |
+
+The 3.2 kHz and 6.667 kHz rows report Δ against the same-arm E1-noRMS, descriptive only.
+
+**Already known / disclosed:**
+- V2 fold MF1 is 0.7340 / 0.7246 / 0.4467 (mean 0.6351), so outcome A needs a classical fold mean ≤ 0.5951.
+- By §14.2, the rule's OR/IR evidence is confounded with the shaft harmonics 3·f_r and 5·f_r on PU, so a weak result is expected. That is why the rule is frozen, not tuned.
+- No fault-frequency statistic has been computed on PU in this project before. Step 2's envelope scalars use fixed bands, not fault frequencies.
+- Run once. A code bug found afterwards is fixed and both results are reported.
+
+### 14.5 26.667 → 13.333 kHz decimation-chain parity (`ml/src/dsp/decim.py`, `ml/src/dsp/check_decim_parity.py`, `firmware/main/dsp_decim.cc`)
+**Sensor:** IIS3DWB, fixed 26.667 kHz ODR, internal LPF1 ≈ 6.3 kHz (per the user; the exact response is TBD from the datasheet or a measurement).
+
+**Chains** (64 kHz PU vibration in):
+
+| Chain | Definition |
+|---|---|
+| T (training) | `resample_poly(5, 24)` → 13.333 kHz, as in `build_paderborn` |
+| DF (deployed, float) | `resample_poly(5, 12)` → 26.667 kHz (stand-in for the sensor ODR; its 241-tap filter is flat to ~12 kHz), then ÷2 with the 41-tap Kaiser(5) half-band FIR that `resample_poly(1, 2)` designs (cutoff fs/4; every second tap is zero) |
+| DQ (deployed, device arithmetic) | as DF, but the 26.667 kHz stream is quantized to int16 (per-file scale: peak = 8192 counts, ¼ full scale) and the ÷2 FIR runs in Q15 integers. This is the C++ algorithm (details below). |
+| DQL (sensitivity, not gated) | DQ preceded by an assumed causal 2nd-order Butterworth 6.3 kHz low-pass standing in for LPF1 |
+
+DQ arithmetic:
+- taps = round(h·2^15), summing to 32772;
+- int32 accumulator (worst case 1.74e9 < 2^31);
+- y = (acc + 2^14) >> 15;
+- output n is centred on input 2n (delay 20 input samples; zero history at reset).
+
+**Design facts** (filter math, no data):
+- The DF/DQ magnitude response matches T within 0.012 dB over 0–6 kHz.
+- Both are −6.0 dB at 6.667 kHz and −22.6 dB at 7.333 kHz, the lowest frequency that aliases into ≤ 6 kHz.
+
+**Parity set:** the 3,126 fold-0 OOF windows (K001, KA04, KI16; train split) at the same window positions as `processed_13k3`, run through the deployed fold-0 INT8 TFLite model (reference kernels).
+
+**Acceptance** (fixed now):
+1. **Chain parity (DQ vs T):** argmax agreement ≥ 0.99 and |ΔMF1| ≤ 0.005 on fold-0 OOF. DF is reported alongside. Max |ΔS|, identical int8 inputs and the int8-logit LSB histogram are descriptive.
+2. **Sanity:** T recomputed from the `.mat` files reproduces the stored V2 S (max |ΔS| < 1e-5).
+3. **C++ bit-exactness:** the C++ decimator equals the Python Q15 reference with 0 mismatches, on the host (g++) and on the ESP32-S3 under QEMU. Test data: 3 self-test segments of 8,232 int16 samples each (the 3 golden windows), streamed in irregular chunk sizes.
+4. **End-to-end on QEMU** (int16 at 26.667 kHz → ÷2 → CPW → INT8 CNN): the existing D13 tolerances (max |ΔS| ≤ 1e-3; ≥ 99% identical int8 inputs and ≤ 1 LSB; logits ≤ 1 LSB; argmax 3/3).
+
+A miss is reported, not tuned away. Already known: the TFLite fold-0 OOF MF1 on T is 0.7224 (§13.5). Nothing about DF, DQ or DQL has been computed.
+
+### 14.6 Results
+Appended below after each run; the pre-registration above is not edited.
+
+#### 14.6.1 Line resolvability (§14.2), `runs/line_resolvability.log`
+`VERDICT PU 6203: FAIL (0/8 speed x record cases resolvable) | KP08 rig insert: TBD (geometry not measured)`
+- BPFO sits 0.81 Hz (900 rpm) / 1.36 Hz (1500 rpm) from 3·f_r; BPFI is the same distance from 5·f_r.
+- The separation needed is 7.43–8.98 Hz with 307 ms windows and 0.92–2.47 Hz with an infinite record.
+
+#### 14.6.2 Frozen classical envelope baseline (§14.4), run once (`python -m ml.src.models.eval_classical`, `runs/classical_baseline.log`, `.csv`)
+Same OOF windows as E1-noRMS (asserted). τ is fit on each fold's 6 training bearings. Synthetic unit tests (`ml/tests/test_classical.py`) passed before the single run.
+
+| Arm | cfg_hash | MF1 [95% CI] | worst recall | fold MF1 f0/f1/f2 | brg MF1 | τ f0/f1/f2 | same-arm E1-noRMS MF1 | Δ (Edge − rule) per fold; mean; paired CI |
+|---|---|---|---|---|---|---|---|---|
+| 3.2k `v2_3k2` | 0cdc2495fb34 | 0.6305 [0.3992, 0.7823] | 0.4832 | 0.7911/0.7273/0.2945 | 0.7833 | 0.55/0.65/0.70 | 0.5022 | −0.0049/−0.3930/−0.0365; −0.1448; [−0.2857, +0.0029] |
+| 6.667k `v2_6k67` | 33cc34c015fe | 0.6286 [0.3857, 0.7587] | 0.3973 | 0.7722/0.7203/0.3212 | 0.6556 | 0.60/0.60/0.65 | 0.5137 | −0.1343/−0.1822/−0.0448; −0.1204; [−0.1841, −0.0281] |
+| **13.333k `v2`** | bde0c8c792c9 | **0.6655** [0.4200, 0.8327] | 0.4741 | 0.7521/0.8256/0.3301 | 0.7833 | 0.65/0.55/0.70 | 0.6785 | −0.0180/−0.1011/+0.1165; **−0.0009**; [−0.1397, +0.2112] |
+
+Per-bearing window accuracy at 13.333k:
+
+| K001 | K002 | K003 | KA04 | KA15 | KA16 | KI04 | KI14 | KI16 |
+|---|---|---|---|---|---|---|---|---|
+| 0.917 | 0.710 | 0.932 | 0.993 | 0.073 | 0.994 | 0.785 | 0.220 | 0.418 |
+
+Confusion at 13.333k (rows true H/OR/IR): [[2663, 281, 178], [877, 2143, 101], [1101, 543, 1482]].
+
+**Outcome B (pre-registered): Δ = −0.0009 < 0.04, so the frozen one-knob rule ties the V2 CNN. The headline must say so.**
+
+Reading (descriptive):
+- The rule shows almost no bandwidth cliff: 0.631 / 0.629 / 0.666. At 3.2k and 6.67k it beats the same-arm CNN; at 6.67k the paired CI excludes 0.
+- The 3.2k → 13.3k cliff of §13 is therefore a property of the learned Edge model, not proof that the information is missing at 3.2 kHz.
+- By §14.2 the rule's OR/IR evidence on PU is confounded with 3·f_r and 5·f_r, so this is "a one-knob rule matches the CNN", not "physics wins".
+- Both methods fail KA15 (rule 0.073).
+
+No deviation from §14.4.
+
+#### 14.6.3 Decimation-chain parity (§14.5) (`python -m ml.src.dsp.check_decim_parity`, `runs/decim_parity.log`, `.json`)
+3,126 fold-0 OOF windows from 240 `.mat` files (K001, KA04, KI16), through the deployed INT8 TFLite model.
+
+| Chain | max\|ΔS\| | p99\|ΔS\| | int8 inputs identical | logit LSB 0/1/2/>2 | argmax = T | MF1 | ΔMF1 |
+|---|---|---|---|---|---|---|---|
+| T | 0 | 0 | 1.0000 | 3126/0/0/0 | 1.0000 | 0.7224 | — |
+| DF | 2.653e-01 | 5.386e-03 | 0.9782 | 1393/1708/24/1 | 0.9971 | 0.7212 | −0.0012 |
+| **DQ** | 1.038e+00 | 1.610e-02 | 0.9575 | 1064/2019/41/2 | **0.9968** | 0.7208 | **−0.0016** |
+| DQL (not gated) | 3.844e+00 | 6.248e-01 | 0.2257 | 3/39/131/2953 | 0.9578 | 0.6736 | −0.0488 |
+
+Q15 vs float ÷2 output: per-window SNR median 67.6 dB, min 59.3 dB.
+
+Acceptance:
+1. **Chain parity: PASS.** DQ vs T argmax 0.9968 (≥ 0.99), |ΔMF1| 0.0016 (≤ 0.005).
+2. **Sanity: PASS.** T recomputed from `.mat` reproduces the stored V2 S, max |ΔS| 0.000e+00.
+3. **C++ bit-exactness: PASS.**
+   - Host: `ml/tests/test_decim.py::test_cpp_decimator_bit_exact_on_host` (g++ -std=c++20, 30,101 random + full-scale samples, irregular chunks).
+   - ESP32-S3 under QEMU: `DECIM bit-exact 0 mismatches / 12318 outputs, 0 bad counts PASS` (`runs/fw_qemu_decim_selftest.log`).
+4. **End-to-end on QEMU: PASS.** `DECIM S max|dS| 3.171e-05 (tol 1e-03) PASS`; `DECIM int8in identical 768/768 = 1.0000 ... PASS`; `DECIM e2e max |dlogit| 0 LSB (tol 1), argmax 3/3 PASS`.
+   - The existing golden self-test is still 0-LSB in the same boot (`SELFTEST PASS`).
+
+Observations:
+- DQL: if the IIS3DWB's LPF1 behaves like the assumed 2nd-order 6.3 kHz Butterworth, the PU-trained model loses 0.049 MF1. The real LPF1 response must be measured, or absorbed by on-rig commissioning (Phase 2).
+- DQ's large max |ΔS| is in the envelope channel; p99 is 0.016.
+
+Firmware (`runs/fw_build_decim.log`, `runs/fw_size_decim.log`):
+- `idf.py build` clean (0 warnings); `edge_v2.bin` 0x7c490 B, 67% of the app partition free.
+- Internal heap after boot: 127,468 B free (was 161,512). The decimator self-test's static buffers (~33 KB) should be shared with the live pipeline buffers in M3.
+- QEMU decimation time per 8,232-sample segment: 519–682 µs. This is QEMU, not real latency.
+
+`pytest ml/tests firmware/tools`: **143 passed** (`runs/pytest_m3.log`).
