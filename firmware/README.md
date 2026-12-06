@@ -45,3 +45,51 @@ python firmware/tools/hil_verify.py --port socket://127.0.0.1:5555 --wait-ready
 after opening the port if you use `--wait-ready`). Host framing tests: `pytest firmware/tools`.
 
 QEMU timings are not real 240 MHz latency; latency is TBD on real hardware.
+
+## Sentinel recording mode (Phase A / M1)
+
+New components in `components/` (plan §7): `sn_frame` (pure logic, all builds, `STREAM SELFTEST`), and the
+hardware-only `drv_adxl345`, `drv_acs712`, `drv_inmp441`, `sn_rig` (compiled only with `CONFIG_SENTINEL_HW`, which
+`sdkconfig.defaults.hw` sets). The QEMU build is unchanged apart from the extra `STREAM SELFTEST` line.
+
+```powershell
+idf.py -B build_stream '-DSDKCONFIG=sdkconfig.stream' '-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.hw;sdkconfig.defaults.stream' build
+idf.py -B build_stream '-DSDKCONFIG=sdkconfig.stream' -p COMx flash
+```
+
+Boot runs the self-tests, prints `STREAM READY`, then sends SNR1 frames (layout: `sentinel/rig/frame.py`) on the
+native USB port: ADXL345 3 x int16 @ 3.2 kHz (32/frame), ACS712 ADC-pin mV @ 10 kHz (256/frame), INMP441 top-16-bit
+@ 16 kHz (256/frame), plus a 1 Hz JSON STATUS frame (per-sensor init result, frames, gaps, TX drops). A sensor that
+fails to start is reported in STATUS and the others keep streaming. Host: `python -m sentinel.rig.record` /
+`python -m sentinel.rig.viewer` (see `sentinel/README.md`). Pins are Kconfig options (`menuconfig` -> Sentinel).
+
+### Pin map (M1, ESP32-S3 N16R8)
+
+Rules (plan §3.5): analog only on ADC1 (GPIO1-10); GPIO26-37 are flash/octal PSRAM; avoid strapping GPIO0/3/45/46;
+GPIO19/20 are native USB (stream port); GPIO43/44 stay UART0 (COM port, flashing); GPIO38/48 are the RGB LED on
+DevKitC-1 boards, left free.
+
+| Device | Device pin | ESP32-S3 | Peripheral | Notes |
+|---|---|---|---|---|
+| ADXL345 | VCC / GND | 3V3 / GND | | GY-291 style breakout |
+| | CS | GPIO15 | SPI3 CS | CS low = SPI mode |
+| | SCL (SCLK) | GPIO16 | SPI3 SCLK | 5 MHz, mode 3 |
+| | SDA (SDI) | GPIO17 | SPI3 MOSI | |
+| | SDO | GPIO18 | SPI3 MISO | |
+| | INT1 | GPIO21 | GPIO (FIFO watermark) | INT2 not connected |
+| INMP441 | VDD / GND | 3V3 / GND | | |
+| | L/R | GND | | left slot |
+| | SCK | GPIO40 | I2S0 BCLK | 16 kHz x 64 = 1.024 MHz |
+| | WS | GPIO41 | I2S0 WS | |
+| | SD | GPIO42 | I2S0 DIN | |
+| ACS712-5A | VCC / GND | 5V (VBUS) / GND | | ~10 mA; 185 mV/A, zero at VCC/2 |
+| | OUT -> 10 k -> node -> 47 k -> GND | node = GPIO1 | ADC1_CH0, 12 dB atten | maps +-5 A to 1.30-2.82 V; 10 nF from GPIO1 to GND |
+| | FILTER (C_F) | 47 nF to GND | | ~2 kHz pole; many breakouts ship 1 nF: replace or parallel |
+| | IP+ / IP- | in series with one motor phase lead | | high-current side: isolated from the logic side |
+| INA219 | VIN+ / VIN- | in series with the node's 5 V input | | measures the whole node (plan §8.5) |
+| | SDA / SCL / VCC / GND | **independent logger** (2nd MCU or USB-I2C bridge) | | never read by the node (it would stop it sleeping) |
+| Reserved: IIS3DWB (M3) | CS / SCLK / MOSI / MISO / INT1 | GPIO10 / 12 / 11 / 13 / 14 | SPI2 (IOMUX pins) | own SPI host, plan §3.5 |
+| Reserved: IR tach | OUT | GPIO47 | MCPWM capture | ground truth only, never a runtime input |
+| Reserved: bus voltage / INA180 | | GPIO2 / GPIO4 | ADC1_CH1 / ADC1_CH3 | optional, plan §3.5 |
+
+Free after this map: GPIO5-9, 39 (and 38/48 if the LED is not used).

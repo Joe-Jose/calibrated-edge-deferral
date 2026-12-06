@@ -1,0 +1,3 @@
+# Sentinel recording mode (plan §8.1), applied after sdkconfig.defaults + sdkconfig.defaults.hw:
+# boot self-tests, then SNR1 raw frames (ADXL345 / ACS712 / INMP441) on native USB-Serial/JTAG instead of HIL.
+CONFIG_SENTINEL_STREAM=y

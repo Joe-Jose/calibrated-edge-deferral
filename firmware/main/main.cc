@@ -16,6 +16,9 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "hil_protocol.h"
+#include "sdkconfig.h"
+#include "sn_frame.h"
+#include "sn_rig.h"
 
 #if __has_include("golden_selftest_data.h")
 #include "golden_selftest_data.h"
@@ -191,6 +194,10 @@ extern "C" void app_main(void) {
   decim_selftest();
 #else
   printf("DECIM SELFTEST SKIPPED (decim_selftest_data.h not generated: python -m ml.tools.export_decim_golden)\n");
+#endif
+  sn_frame_selftest();  // Sentinel: SNR1 framing parity with sentinel/rig/frame.py
+#if CONFIG_SENTINEL_STREAM
+  sn_rig_stream_forever();  // recording mode (sdkconfig.defaults.stream); replaces HIL serving
 #endif
   printf("HIL READY\n");
   fflush(stdout);

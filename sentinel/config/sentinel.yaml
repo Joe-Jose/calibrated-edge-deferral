@@ -1,0 +1,36 @@
+# Sentinel constants. Tags follow docs/SENTINEL_PLAN.md: (dev) = tunable on healthy + dev sessions until the
+# M4 freeze; (fixed) = changes only with the user's approval. Frozen copy + FREEZE_M4.json at M4 (§8.8).
+config_version: 1
+
+motor:
+  pole_pairs: 7                 # (fixed) A2212 14 poles; a wrong value shows up as a constant ratio error in C1
+
+acs712:
+  fs_hz: 10000                  # (dev) plan §3.5 fs_i
+  sens_mv_per_a: 185.0          # ACS712-5A datasheet
+  vcc_zero_mv: 2500.0           # sensor-side zero (VCC/2); replaced by the measured motor-off offset at M1
+  divider: 0.824561             # 47k / (10k + 47k), plan §3.5
+
+adxl345:
+  fs_hz: 3200
+  g_per_lsb: 0.0039             # FULL_RES
+
+inmp441:
+  fs_hz: 16000                  # (dev) plan §3.1
+
+vtach:                          # plan §4.1
+  frame: 2048                   # samples at fs_i (0.2048 s)
+  harmonics: [1, 5, 7]
+  f_min_hz: 140.0               # (dev) 7 x 1200 / 60
+  f_max_hz: 817.0               # (dev) 7 x 7000 / 60
+  nyquist_frac: 0.9
+  c_min_db: 12.0                # (dev)
+  i_off_a: 0.05                 # (dev) motor-running threshold on I_rms; set from motor-off data at M1
+  stationary_tol: 0.01          # (dev)
+
+viewer:
+  window_s: 1.0                 # time-domain span shown
+  fft:                          # FFT length per channel (plan §4.3 window sizes)
+    adxl345: 4096
+    acs712: 2048
+    inmp441: 16384
