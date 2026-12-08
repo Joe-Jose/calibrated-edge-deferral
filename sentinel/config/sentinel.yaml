@@ -34,3 +34,15 @@ viewer:
     adxl345: 4096
     acs712: 2048
     inmp441: 16384
+
+bringup:                        # bench sanity limits for python -m sentinel.calibrate (dev; not claims)
+  warmup_s: 0.5                 # frames in the first warmup_s of device time are discarded
+  fs_tol: 0.05                  # measured vs nominal sample rate
+  adxl_g_min: 0.85              # |mean acceleration| window, g (ADXL345 offset + sensitivity tolerance)
+  adxl_g_max: 1.15
+  adxl_tilt_max_deg: 15.0       # angle between the gravity vector and the Z axis
+  adxl_noise_max_mg: 50.0       # per-axis RMS; above this the board is not stationary
+  acs_zero_pin_tol_mv: 150.0    # zero at the ADC pin vs nominal vcc_zero_mv x divider
+  acs_off_noise_max_a: 0.10     # RMS above this: motor running or a floating input; zero not saved
+  acs_pin_min_mv: 200.0         # pin mean outside [min, max] = railed / unwired
+  acs_pin_max_mv: 3000.0

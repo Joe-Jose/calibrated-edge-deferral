@@ -18,11 +18,13 @@ from sentinel.rig.synth import SynthNode
 def serial_source(port: str, baud: int = 2_000_000) -> Iterator[bytes]:
     import serial  # pyserial
 
-    with serial.Serial(port, baud, timeout=0.05) as s:
+    s = serial.Serial()
+    s.port, s.baudrate, s.timeout = port, baud, 0.05
+    s.dtr = s.rts = False  # do not drive the S3 USB-Serial/JTAG reset/boot lines when opening
+    s.open()
+    with s:
         while True:
-            b = s.read(65536 if s.in_waiting > 65536 else max(1, s.in_waiting))
-            if b:
-                yield b
+            yield s.read(min(65536, max(1, s.in_waiting)))  # b"" on timeout so callers can time out
 
 
 def synth_source(node: SynthNode | None = None, realtime: bool = True, seconds: float | None = None,

@@ -20,6 +20,7 @@ import time
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
+from sentinel.rig import cal as calmod
 from sentinel.rig import frame as fr
 from sentinel.rig import session as ses
 from sentinel.rig import sources
@@ -37,6 +38,7 @@ class Recorder:
         self.t_start = time.time()
         self.bytes = 0
         self.last_status: dict | None = None
+        self.cal: dict | None = None
 
     def write(self, f: fr.Frame, raw: bytes) -> None:
         self.f.write(raw)
@@ -48,7 +50,7 @@ class Recorder:
     def summary(self, parser: fr.FrameParser) -> dict:
         return {"source": self.source, "wall_s": round(time.time() - self.t_start, 3), "bytes": self.bytes,
                 "parser": vars(parser.stats), "channels": {k: t.summary() for k, t in sorted(self.tracks.items())},
-                "last_status": self.last_status}
+                "last_status": self.last_status, "cal_acs712": self.cal}
 
     def close(self, parser: fr.FrameParser) -> dict:
         self.f.close()
@@ -89,6 +91,15 @@ def add_source_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--mqtt-port", type=int, default=1883)
     ap.add_argument("--rpm", type=float, default=3000.0, help="synth speed")
     ap.add_argument("--ramp", action="store_true", help="synth speed profile 1800 -> 4500 -> 3000 RPM")
+    ap.add_argument("--cal", default=str(calmod.CAL_ACS712),
+                    help="ACS712 zero calibration (default data/rig/cal_acs712.json; ignored for --synth)")
+
+
+def load_cal(a: argparse.Namespace) -> dict | None:
+    """Bench ACS712 zero for real-sensor sources; the synthetic node always uses the nominal zero."""
+    cal = None if a.synth else calmod.load_acs712(a.cal)
+    print(calmod.describe(cal) if not a.synth else "ACS712 zero: nominal (synthetic node)", file=sys.stderr)
+    return cal
 
 
 def main() -> None:
@@ -103,8 +114,12 @@ def main() -> None:
         doc = ses.load(a.session, root=Path(a.root))
         if doc["label"] == "report" and (a.synth or a.replay):
             raise ses.SessionError("synthetic/replayed data cannot go into a report session")
+        cal = load_cal(a)
         name, chunks = open_source(a)
         rec = Recorder(Path(a.root) / a.session, name)
+        if cal:  # the session keeps the exact calibration it was recorded with
+            calmod.save_acs712({k: v for k, v in cal.items() if k != "schema"}, rec.dir / "cal_acs712.json")
+            rec.cal = cal
     except ses.SessionError as e:
         raise SystemExit(f"refused: {e}")
     t_end = time.monotonic() + a.seconds if a.seconds else None
@@ -113,7 +128,7 @@ def main() -> None:
     viewer = None
     if a.view:
         from sentinel.rig.viewer import Viewer
-        viewer = Viewer()
+        viewer = Viewer(calmod.zero_mv(cal))
 
     def on_frame(f, raw):
         rec.write(f, raw)

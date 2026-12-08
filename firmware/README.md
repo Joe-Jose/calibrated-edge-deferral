@@ -1,4 +1,4 @@
-# V2 Edge firmware (ESP32-S3 N16R8, ESP-IDF v5.5)
+# V2 Edge firmware (ESP32-S3-DevKitC-1 v1.1, WROOM-1-N8R8, ESP-IDF v5.5)
 
 V2 DSP (13.333 kHz CPW, `cfg_hash=bde0c8c792c9`) + fold-0 INT8 TFLite Micro model, boot self-test, Mode A HIL protocol.
 
@@ -63,11 +63,24 @@ native USB port: ADXL345 3 x int16 @ 3.2 kHz (32/frame), ACS712 ADC-pin mV @ 10 
 fails to start is reported in STATUS and the others keep streaming. Host: `python -m sentinel.rig.record` /
 `python -m sentinel.rig.viewer` (see `sentinel/README.md`). Pins are Kconfig options (`menuconfig` -> Sentinel).
 
-### Pin map (M1, ESP32-S3 N16R8)
+### Board
 
-Rules (plan §3.5): analog only on ADC1 (GPIO1-10); GPIO26-37 are flash/octal PSRAM; avoid strapping GPIO0/3/45/46;
-GPIO19/20 are native USB (stream port); GPIO43/44 stay UART0 (COM port, flashing); GPIO38/48 are the RGB LED on
-DevKitC-1 boards, left free.
+ESP32-S3-DevKitC-1 **v1.1** with ESP32-S3-WROOM-1-**N8R8**: 8 MB quad flash (`CONFIG_ESPTOOLPY_FLASHSIZE_8MB`,
+QIO), 8 MB octal PSRAM (`CONFIG_SPIRAM_MODE_OCT`, hardware builds only). Partition table: IDF
+`partitions_singleapp_large.csv` (nvs 24 KB, phy 4 KB, factory 1.5 MB); no custom `partitions.csv` yet.
+Two USB-C connectors: **"USB"** = native USB-Serial/JTAG (GPIO19/20): the SNR1 stream and HIL port, also flashes;
+**"UART"** = USB-to-UART bridge on UART0 (GPIO43/44): boot ROM log / flashing.
+
+### Pin map (M1, DevKitC-1 v1.1 / N8R8)
+
+Rules (plan §3.5): analog only on ADC1 (GPIO1-10); GPIO26-32 are flash and GPIO33-37 octal PSRAM (35/36/37 are
+on header J3 but unusable on N8R8); avoid strapping GPIO0/3/45/46;
+GPIO19/20 are native USB (stream port); GPIO43/44 stay UART0 (COM port, flashing); GPIO38 is the v1.1 RGB LED
+(GPIO48 on v1.0), both left free; GPIO15/16 (XTAL_32K) are free because the DevKitC-1 fits no 32 kHz crystal;
+GPIO39-42 (JTAG pads) are free because JTAG runs over the native USB. Every pin below is on a header:
+J1 = left row (3V3, 3V3, RST, 4, 5, 6, 7, **15, 16, 17, 18**, 8, 3, 46, 9, 10, 11, 12, 13, 14, 5V, GND),
+J3 = right row (GND, 43, 44, **1**, 2, **42, 41, 40**, 39, 38, 37, 36, 35, 0, 45, 48, 47, **21**, 20, 19, GND, GND).
+The ADXL345 SPI lines are four adjacent J1 pins, the INMP441 three adjacent J3 pins.
 
 | Device | Device pin | ESP32-S3 | Peripheral | Notes |
 |---|---|---|---|---|
@@ -92,4 +105,4 @@ DevKitC-1 boards, left free.
 | Reserved: IR tach | OUT | GPIO47 | MCPWM capture | ground truth only, never a runtime input |
 | Reserved: bus voltage / INA180 | | GPIO2 / GPIO4 | ADC1_CH1 / ADC1_CH3 | optional, plan §3.5 |
 
-Free after this map: GPIO5-9, 39 (and 38/48 if the LED is not used).
+Free after this map: GPIO5-9, 39, 48 (and 38 if the LED is not used).

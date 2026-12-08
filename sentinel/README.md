@@ -27,6 +27,20 @@ pytest sentinel/tests
 Synthetic sessions are `dev` only (the recorder refuses synth/replay into a `report` session). Delete
 `data/rig/synth_check/` afterwards so it is never mistaken for rig data.
 
+## Bench bring-up and calibration (`sentinel/calibrate.py`)
+
+```powershell
+python -m sentinel.calibrate --port COM7                # board still, motor OFF: ADXL345 check + ACS712 zero
+python -m sentinel.calibrate --port COM7 --only adxl    # re-check the accelerometer only
+```
+
+Checks (limits in `config/sentinel.yaml` `bringup:`): sensor init + 0 seq gaps + 0 device overruns, fs within 5%,
+ADXL345 |g| 0.85-1.15 g within 15 deg of Z, per-axis RMS noise; ACS712 pin mean in range and within 150 mV of
+nominal, motor-off noise below 100 mA. The ACS712 zero is written to `data/rig/cal_acs712.json` only if every
+ACS712 check passes (`--force` overrides). `record.py` and `viewer.py` load it automatically (`--cal` to choose another
+file), and the recorder copies it into each session directory. Redo it after any change to the ACS712 supply,
+divider or wiring. The INMP441 channel is ignored (an unwired I2S input streams zeros).
+
 ## With the node (recording-mode firmware, `firmware/README.md`)
 
 ```powershell

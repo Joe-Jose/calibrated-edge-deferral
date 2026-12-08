@@ -49,9 +49,10 @@ class Ring:
 class Buffers:
     """Thread-safe channel rings + virtual-tach history; no GUI (tested headless)."""
 
-    def __init__(self):
+    def __init__(self, zero_mv: float | None = None):
         cfg = config.load()
         self.cfg = cfg
+        self.zero_mv = zero_mv  # ACS712 sensor-side zero (cal_acs712.json); None = nominal
         self.lock = threading.Lock()
         fft = cfg["viewer"]["fft"]
         self.rings = {fr.CH_ADXL345: Ring(fft["adxl345"], 3), fr.CH_ACS712: Ring(max(fft["acs712"], 4096), 1),
@@ -76,7 +77,7 @@ class Buffers:
                 n = self.cfg["vtach"]["frame"]
                 if self._acs_since >= n and r.n >= n:  # one vtach frame per 2048 new samples
                     self._acs_since = 0
-                    v = vtach_frame(mv_to_amps(r.last(n)[:, 0]), r.fs)
+                    v = vtach_frame(mv_to_amps(r.last(n)[:, 0], self.zero_mv), r.fs)
                     self.rpm_hist.append((r.t_last_us * 1e-6, v.rpm, v.valid))
                     self.last_vtach = v
 
@@ -90,8 +91,8 @@ def spectrum(x: np.ndarray, fs: float) -> tuple[np.ndarray, np.ndarray]:
 
 
 class Viewer:
-    def __init__(self):
-        self.b = Buffers()
+    def __init__(self, zero_mv: float | None = None):
+        self.b = Buffers(zero_mv)
 
     def push(self, f: fr.Frame) -> None:
         self.b.push(f)
@@ -125,7 +126,7 @@ class Viewer:
             a_t.set_title(f"{name}  ({n} samples, fs {fs:g} Hz)", fontsize=9)
             if n == 0 or fs == 0:
                 continue
-            y = mv_to_amps(x) if scale is None else x * scale
+            y = mv_to_amps(x, b.zero_mv) if scale is None else x * scale
             m = int(min(len(y), win_s * fs))
             t = np.arange(m) / fs
             for k in range(y.shape[1]):
@@ -174,14 +175,16 @@ class Viewer:
 
 
 def main() -> None:
-    from sentinel.rig.record import add_source_args, open_source, pump
+    from sentinel.rig import cal as calmod
+    from sentinel.rig.record import add_source_args, load_cal, open_source, pump
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     add_source_args(ap)
     a = ap.parse_args()
     a.view = True
+    cal = load_cal(a)
     _, chunks = open_source(a)
-    v = Viewer()
+    v = Viewer(calmod.zero_mv(cal))
     v.run_with_pump(lambda st: pump(chunks, lambda f, raw: v.push(f), stop=st))
 
 

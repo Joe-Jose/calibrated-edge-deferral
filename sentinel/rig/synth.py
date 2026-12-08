@@ -35,7 +35,7 @@ def rpm_profile(segments: list[tuple[float, float]]):
 
 
 class SynthNode:
-    def __init__(self, rpm=3000.0, i_amp=0.6, seed=0, boot_id=1, t_start_us=1_000_000, profile=None):
+    def __init__(self, rpm=3000.0, i_amp=0.6, seed=0, boot_id=1, t_start_us=1_000_000, profile=None, vib=1.0):
         cfg = config.load()
         self.p = cfg["motor"]["pole_pairs"]
         self.acs = cfg["acs712"]
@@ -43,6 +43,7 @@ class SynthNode:
         self.boot_id = boot_id
         self.t_start_us = t_start_us
         self.i_amp = i_amp
+        self.vib = vib  # 0 = motor off: no shaft-synchronous vibration
         self.profile = profile or (lambda t: np.full_like(t, rpm, dtype=np.float64))
         # (fs, samples per frame); frame sizes as in firmware sn_rig.c
         self.ch = {fr.CH_ADXL345: [cfg["adxl345"]["fs_hz"], 32], fr.CH_ACS712: [self.acs["fs_hz"], 256],
@@ -76,7 +77,7 @@ class SynthNode:
             return np.rint(mv)[:, None]
         if c == fr.CH_ADXL345:
             g = 1 / 0.0039
-            x = 0.05 * g * np.sin(th) + 0.02 * g * np.sin(2 * th + 0.3) + 0.01 * g * np.sin(BPFO_ORDER * th)
+            x = self.vib * 0.05 * g * np.sin(th) + self.vib * 0.02 * g * np.sin(2 * th + 0.3) + self.vib * 0.01 * g * np.sin(BPFO_ORDER * th)
             out = np.stack([x + 0.01 * g * r.standard_normal(n), 0.5 * x + 0.01 * g * r.standard_normal(n),
                             g + 0.8 * x + 0.01 * g * r.standard_normal(n)], axis=1)
             return np.rint(out)
@@ -98,7 +99,10 @@ class SynthNode:
         while self.status_seq + 1 <= t_s:  # 1 Hz status, like the firmware
             self.status_seq += 1
             t = self.t_start_us + self.status_seq * 1_000_000
-            js = json.dumps({"fw": "synth", "boot_id": self.boot_id, "up_us": t}).encode()
+            ch = {n: {"init": "ESP_OK", "frames": self.seq[c], "gaps": 0, "tx_drop": 0}
+                  for n, c in (("adxl345", fr.CH_ADXL345), ("acs712", fr.CH_ACS712), ("inmp441", fr.CH_INMP441))}
+            js = json.dumps({"fw": "synth", "boot_id": self.boot_id, "up_us": t, "pins": "synthetic",
+                             "ch": ch}).encode()  # same fields as firmware sn_rig status_task
             out.append((t, fr.encode(fr.CH_STATUS, 0, 0, self.boot_id, self.status_seq - 1, t, 0, js)))
         self.t_s = t_s
         return [b for _, b in sorted(out, key=lambda z: z[0])]

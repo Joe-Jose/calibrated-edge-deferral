@@ -1,7 +1,7 @@
-# V2 Edge firmware, ESP32-S3 N16R8. Default build = QEMU/offline: UART0 console, no PSRAM.
+# V2 Edge firmware, ESP32-S3-DevKitC-1 v1.1 (WROOM-1-N8R8: 8 MB quad flash, 8 MB octal PSRAM). Default build = QEMU/offline: UART0 console, no PSRAM.
 # Real board: add sdkconfig.defaults.hw (see README.md).
 CONFIG_IDF_TARGET="esp32s3"
-CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
 CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
 CONFIG_COMPILER_OPTIMIZATION_PERF=y

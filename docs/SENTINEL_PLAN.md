@@ -3,6 +3,7 @@
 | | |
 |---|---|
 | **Status** | v1 spec, written 2026-12-06 on branch `phase2-sentinel` (base tag `phase0-freeze`) |
+| **Revisions** | 2026-12-08 (user decision, before any rig data): node locked to ESP32-S3-DevKitC-1 v1.1 (WROOM-1-N8R8, 8 MB flash); LittleFS buffer ≈ 8 → ≈ 4.5 MB (§5.4, §7); C6 (ii) longest Wi-Fi drop 180 → 90 s (§8.7) |
 | **Replaces** | the earlier Phase 2 "stethoscope" plan, now in `docs/archive/` and out of scope (§1) |
 | **Source of truth** | this file |
 | **Constant tags** | **(dev)** = a default chosen before any rig data; it may be tuned on healthy and `dev` sessions until the M4 freeze (§8.8). **(fixed)** = locked by this spec; it changes only with the user's approval. |
@@ -83,7 +84,7 @@ A produces the risk signal and its explanation. B decides how much energy and ra
 ## 2. System overview
 
 ```
-                         ESP32-S3 N16R8 node (retrofit; observes only)
+                  ESP32-S3-DevKitC-1 v1.1 (N8R8) node (retrofit; observes only)
   motor phase lead --> ACS712 --> ADC1 DMA 10 kHz --> VIRTUAL TACH (RPM, confidence, I_rms) --+
   test housing ------> ADXL345 SPI 3.2 kHz FIFO -----------+                                 |
    (M3 sensor plate)-> IIS3DWB SPI 26.667 kHz -> Decim2 ---+--> ORDER-BAND FEATURES (ob-v1) <-+
@@ -112,7 +113,7 @@ A produces the risk signal and its explanation. B decides how much energy and ra
 
 | Item | Role | Interface | Notes |
 |---|---|---|---|
-| ESP32-S3 N16R8 | Edge node | — | 16 MB flash, 8 MB octal PSRAM |
+| ESP32-S3-DevKitC-1 v1.1 (ESP32-S3-WROOM-1-N8R8) | Edge node | — | 8 MB quad flash, 8 MB octal PSRAM. Stream/console on the native "USB" connector (GPIO19/20). |
 | ADXL345 | GREEN watchdog and low-band vibration | SPI (≤ 5 MHz); ODR 3.2 kHz; 32-sample FIFO; INT1 activity interrupt | ±16 g full resolution |
 | INMP441 | Acoustic order-band features (AMBER only) | I2S standard RX at 16 kHz (dev) | Sensor only (§1 rule 2) |
 | ACS712-5A | Phase current, for the virtual tach and as a load proxy | Analog to ADC1 continuous (DMA) | 185 mV/A; 5 V supply; ≈ 10 mA draw |
@@ -397,10 +398,10 @@ Evaluated per snapshot or window; first match wins.
 
 ### 5.4 Offline buffering (RED)
 
-- **Buffers.** A PSRAM ring (≈ 4 MB, dev) spills to a LittleFS partition (≈ 8 MB, dev) while Wi-Fi is down.
+- **Buffers.** A PSRAM ring (≈ 4 MB, dev) spills to a LittleFS partition (≈ 4.5 MB, dev; bounded by the 8 MB flash, §7) while Wi-Fi is down.
 - **Record header:** (boot_id, seq, t_us, type, CRC32).
 - **Eviction.** Oldest raw data first. Features and alerts are never evicted before raw.
-- **Capacity.** At 46.7 kB/s, the PSRAM ring holds ≈ 90 s and the flash ≈ 180 s. Beyond that the node keeps all features plus 1 raw window in 5 (dev).
+- **Capacity.** At 46.7 kB/s, the PSRAM ring holds ≈ 90 s (≈ 86 s at 4 MB) and the flash ≈ 90 s (≈ 96 s at 4.5 MB). Beyond that the node keeps all features plus 1 raw window in 5 (dev).
 - **Reconnect.** The backlog drains oldest-first with its original timestamps. The base station de-duplicates on (boot_id, seq) and reports any gaps.
 
 ### 5.5 Timebase
@@ -585,10 +586,10 @@ sentinel/
 
 **Phase 0 open item.** The decimator self-test's static buffers take ≈ 33 KB of internal RAM. Heap-allocate them and free them after the test: QEMU keeps passing and the hardware build gets the RAM back.
 
-**Partitions** (custom, 16 MB):
+**Partitions** (custom, 8 MB flash):
 - `nvs` (includes the threshold slots);
 - a 3 MB factory app;
-- an ≈ 8 MB LittleFS `buffer` (dev).
+- an ≈ 4.5 MB LittleFS `buffer` (dev; at most ≈ 4.9 MB fits after nvs, phy and the 3 MB app).
 
 App (firmware) OTA is out of scope; only threshold OTA is in.
 
@@ -781,7 +782,7 @@ All splits are offline replays of the `report` recording-mode sessions.
 
 The checklist:
 - (i) OTA fault injection: 1 good blob accepted; 5 bad blobs rejected (corrupt byte, wrong device, stale version, oversize, bad schema); rollback restores the previous slot; power cut during the write → the previous slot stays active.
-- (ii) Wi-Fi drops of 60 s and 180 s while in RED: 0 gaps within buffer capacity and 0 duplicates.
+- (ii) Wi-Fi drops of 60 s and 90 s while in RED: 0 gaps within buffer capacity and 0 duplicates.
 - (iii) Snapshot → decision latency p95 ≤ 250 ms on hardware.
 
 | Outcome | Condition |
