@@ -23,6 +23,12 @@
 #include "sn_frame.h"
 
 #define ADXL_FRAME 32          // samples x 3 axes per frame (10 ms)
+#define ADXL_POLL_US 5000      // drain at least every 5 ms (16 samples = half the 32-entry FIFO), with or without INT1
+#define ADXL_SPI_HZ 2000000    // >= 2 MHz at 3.2 kHz ODR (datasheet); 2 MHz + weak pad drive = less coupling into ADC1
+#define ADXL_NOTIFY_TIMER (1u << 1)                            // DRV_ADXL345_NOTIFY_INT1 is bit 0
+#define INT1_EXPECT_HZ (ADXL345_FS_HZ / ADXL345_WATERMARK)     // 200 real watermark edges/s
+#define INT1_WIN_TICKS (1000000 / ADXL_POLL_US)                // INT1 health window: 1 s of timer ticks
+#define INT1_RETRY_WIN 10                                      // after a storm, re-try INT1 every 10 windows (10 s)
 #define MIC_FRAME 256          // 16 ms at 16 kHz
 #define MIC_WARMUP_MS 100      // plan §5.1 warm-up discard (dev)
 
@@ -34,6 +40,8 @@ typedef struct {
 static SemaphoreHandle_t s_link;
 static uint32_t s_boot_id;
 static ch_stat_t s_st[6];
+static const char* volatile s_int1_mode = "none";  // STATUS: live | dead | storm | trial | none
+static volatile uint32_t s_int1_storms;
 
 static uint32_t next_boot_id(void) {
   uint32_t id = 0;
@@ -54,7 +62,8 @@ static uint32_t next_boot_id(void) {
   return esp_random() | 0x80000000u;  // NVS unavailable: random, top bit marks it
 }
 
-// Encodes and writes one frame; never blocks long (a slow or absent host costs frames, visible as seq gaps).
+// Encodes and writes one frame; never blocks (a slow or absent host costs frames, visible as seq gaps), so a full
+// TX ring cannot hold the link mutex while the ADXL345 FIFO fills. The write is all-or-nothing (byte ringbuffer).
 static void send(uint8_t ch, uint8_t n_axes, uint8_t flags, uint64_t t0_us, uint32_t fs_mhz, uint16_t n,
                  const void* payload, size_t len, uint8_t* buf) {
   ch_stat_t* s = &s_st[ch];
@@ -63,28 +72,67 @@ static void send(uint8_t ch, uint8_t n_axes, uint8_t flags, uint64_t t0_us, uint
   const size_t total = sn_frame_encode(&h, payload, len, buf, SN_FRAME_MAX_LEN);
   if (!total) return;
   xSemaphoreTake(s_link, portMAX_DELAY);
-  const int w = usb_serial_jtag_write_bytes(buf, total, 1);
+  const int w = usb_serial_jtag_write_bytes(buf, total, 0);
   xSemaphoreGive(s_link);
   if (w == (int)total) s->frames++;
   else s->tx_drop++;
   if (flags & SN_FLAG_GAP) s->gaps++;
 }
 
+static void adxl_poll_cb(void* task) { xTaskNotify((TaskHandle_t)task, ADXL_NOTIFY_TIMER, eSetBits); }
+
 static void adxl_task(void* arg) {
   static int16_t xyz[ADXL_FRAME][3];
   static uint8_t buf[SN_FRAME_HDR_LEN + sizeof(xyz) + SN_FRAME_TRL_LEN];
   const drv_adxl345_cfg_t cfg = {.host = SPI3_HOST, .sclk = CONFIG_SN_PIN_ADXL_SCLK, .mosi = CONFIG_SN_PIN_ADXL_MOSI,
                                  .miso = CONFIG_SN_PIN_ADXL_MISO, .cs = CONFIG_SN_PIN_ADXL_CS,
-                                 .int1 = CONFIG_SN_PIN_ADXL_INT1, .clk_hz = 5000000};
+                                 .int1 = CONFIG_SN_PIN_ADXL_INT1, .clk_hz = ADXL_SPI_HZ};
+  // Wake sources: the INT1 watermark edge and a periodic esp_timer. The timer is independent of the FreeRTOS tick
+  // (100 Hz: a tick-based timeout cannot poll faster than 10 ms, the time the FIFO takes to fill).
+  // Every SPI transaction couples into ADC1, so a wake only touches SPI when there is data to drain:
+  // - INT1 live (1 s window holds 100..400 edges): drain iff the INT1 line is high (FIFO >= watermark). An INT1 wake
+  //   with the line low is a glitch; a timer wake with the line high is a missed edge.
+  // - INT1 dead (< 100 edges/s; the pull-down holds a loose wire low) or in trial: drain on the timer only.
+  // - INT1 storm (> 400 edges/s, 2x the watermark rate): interrupt off, timer only, re-try every INT1_RETRY_WIN s.
+  const esp_timer_create_args_t ta = {.callback = adxl_poll_cb, .arg = xTaskGetCurrentTaskHandle(), .name = "sn_adxl"};
+  esp_timer_handle_t poll = NULL;
   uint8_t devid = 0;
-  s_st[SN_CH_ADXL345].init_err = drv_adxl345_init(&cfg, xTaskGetCurrentTaskHandle(), &devid);
-  if (s_st[SN_CH_ADXL345].init_err != ESP_OK) vTaskDelete(NULL);
+  esp_err_t e = drv_adxl345_init(&cfg, xTaskGetCurrentTaskHandle(), &devid);
+  if (e == ESP_OK && (e = esp_timer_create(&ta, &poll)) == ESP_OK) e = esp_timer_start_periodic(poll, ADXL_POLL_US);
+  s_st[SN_CH_ADXL345].init_err = e;
+  if (e != ESP_OK) vTaskDelete(NULL);
   const int64_t dt_us = 1000000 / ADXL345_FS_HZ;
   int fill = 0;
   uint8_t flags = 0;
   int64_t t0 = 0;
+  const bool has_int1 = drv_adxl345_int1_level() >= 0;
+  bool int1_on = has_int1, int1_live = false;
+  uint32_t ticks = 0, retry = 0, edges0 = drv_adxl345_int1_count();
+  s_int1_mode = has_int1 ? "trial" : "none";
   for (;;) {
-    ulTaskNotifyTake(pdTRUE, 2);  // INT1 watermark edge; 2-tick fallback poll
+    uint32_t bits = 0;
+    xTaskNotifyWait(0, UINT32_MAX, &bits, portMAX_DELAY);
+    const bool timer = bits & ADXL_NOTIFY_TIMER;
+    if (timer && has_int1 && ++ticks == INT1_WIN_TICKS) {  // 1 s INT1 health window
+      ticks = 0;
+      const uint32_t c = drv_adxl345_int1_count(), edges = c - edges0;
+      edges0 = c;
+      if (int1_on && edges > 2 * INT1_EXPECT_HZ) {
+        drv_adxl345_int1_enable(false);
+        int1_on = int1_live = false;
+        retry = INT1_RETRY_WIN;
+        s_int1_storms++;
+        s_int1_mode = "storm";
+      } else if (int1_on) {
+        int1_live = edges >= INT1_EXPECT_HZ / 2;
+        s_int1_mode = int1_live ? "live" : "dead";
+      } else if (--retry == 0) {
+        drv_adxl345_int1_enable(true);
+        int1_on = true;
+        s_int1_mode = "trial";
+      }
+    }
+    if (!(int1_live ? drv_adxl345_int1_level() > 0 : timer)) continue;  // nothing to drain: no SPI
     if (drv_adxl345_overrun()) flags |= SN_FLAG_GAP;
     const int k = drv_adxl345_fifo_entries();
     if (k < 0) continue;
@@ -144,10 +192,13 @@ static void status_task(void* arg) {
   static const char* names[] = {"status", "adxl345", "acs712", "inmp441"};
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(1000));
-    int n = snprintf(js, sizeof(js), "{\"fw\":\"sentinel-stream-0.1\",\"boot_id\":%lu,\"up_us\":%lld,"
-                     "\"heap_int\":%u,\"pins\":{\"adxl\":[%d,%d,%d,%d,%d],\"acs\":%d,\"i2s\":[%d,%d,%d]},\"ch\":{",
+    int n = snprintf(js, sizeof(js), "{\"fw\":\"sentinel-stream-0.2\",\"boot_id\":%lu,\"up_us\":%lld,"
+                     "\"heap_int\":%u,\"adxl_int1\":%lu,\"adxl_int1_mode\":\"%s\",\"adxl_int1_storms\":%lu,"
+                     "\"pins\":{\"adxl\":[%d,%d,%d,%d,%d],\"acs\":%d,\"i2s\":[%d,%d,%d]},\"ch\":{",
                      (unsigned long)s_boot_id, (long long)esp_timer_get_time(),
-                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), CONFIG_SN_PIN_ADXL_CS,
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                     (unsigned long)drv_adxl345_int1_count(), s_int1_mode, (unsigned long)s_int1_storms,
+                     CONFIG_SN_PIN_ADXL_CS,
                      CONFIG_SN_PIN_ADXL_SCLK, CONFIG_SN_PIN_ADXL_MOSI, CONFIG_SN_PIN_ADXL_MISO, CONFIG_SN_PIN_ADXL_INT1,
                      CONFIG_SN_PIN_ACS712, CONFIG_SN_PIN_I2S_BCLK, CONFIG_SN_PIN_I2S_WS, CONFIG_SN_PIN_I2S_DIN);
     for (int c = 1; c <= 3 && n < (int)sizeof(js); ++c)

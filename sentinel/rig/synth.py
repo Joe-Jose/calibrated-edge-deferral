@@ -101,8 +101,10 @@ class SynthNode:
             t = self.t_start_us + self.status_seq * 1_000_000
             ch = {n: {"init": "ESP_OK", "frames": self.seq[c], "gaps": 0, "tx_drop": 0}
                   for n, c in (("adxl345", fr.CH_ADXL345), ("acs712", fr.CH_ACS712), ("inmp441", fr.CH_INMP441))}
-            js = json.dumps({"fw": "synth", "boot_id": self.boot_id, "up_us": t, "pins": "synthetic",
-                             "ch": ch}).encode()  # same fields as firmware sn_rig status_task
+            js = json.dumps({"fw": "synth", "boot_id": self.boot_id, "up_us": t,
+                             "adxl_int1": 2 * self.seq[fr.CH_ADXL345],  # 2 watermark (16) edges per 32-sample frame
+                             "adxl_int1_mode": "live", "adxl_int1_storms": 0,
+                             "pins": "synthetic", "ch": ch}).encode()  # same fields as firmware sn_rig status_task
             out.append((t, fr.encode(fr.CH_STATUS, 0, 0, self.boot_id, self.status_seq - 1, t, 0, js)))
         self.t_s = t_s
         return [b for _, b in sorted(out, key=lambda z: z[0])]

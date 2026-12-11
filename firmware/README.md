@@ -86,10 +86,10 @@ The ADXL345 SPI lines are four adjacent J1 pins, the INMP441 three adjacent J3 p
 |---|---|---|---|---|
 | ADXL345 | VCC / GND | 3V3 / GND | | GY-291 style breakout |
 | | CS | GPIO15 | SPI3 CS | CS low = SPI mode |
-| | SCL (SCLK) | GPIO16 | SPI3 SCLK | 5 MHz, mode 3 |
+| | SCL (SCLK) | GPIO16 | SPI3 SCLK | 2 MHz, mode 3; SCLK/MOSI/CS at the weakest pad drive (ADC1 coupling) |
 | | SDA (SDI) | GPIO17 | SPI3 MOSI | |
 | | SDO | GPIO18 | SPI3 MISO | |
-| | INT1 | GPIO21 | GPIO (FIFO watermark) | INT2 not connected |
+| | INT1 | GPIO21 | GPIO (FIFO watermark), internal pull-down | INT2 not connected. Optional: a 5 ms timer drains the FIFO when INT1 is dead or storming (STATUS `adxl_int1_mode`) |
 | INMP441 | VDD / GND | 3V3 / GND | | |
 | | L/R | GND | | left slot |
 | | SCK | GPIO40 | I2S0 BCLK | 16 kHz x 64 = 1.024 MHz |

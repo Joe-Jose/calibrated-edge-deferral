@@ -14,15 +14,27 @@ from pathlib import Path
 
 from sentinel.rig.synth import SynthNode
 
+SERIAL_FLUSH_S = 0.25  # discard this long after open: the node's TX ring (16 KB) still holds frames from before
+
 
 def serial_source(port: str, baud: int = 2_000_000) -> Iterator[bytes]:
     import serial  # pyserial
 
     s = serial.Serial()
     s.port, s.baudrate, s.timeout = port, baud, 0.05
-    s.dtr = s.rts = False  # do not drive the S3 USB-Serial/JTAG reset/boot lines when opening
+    # The S3 USB-Serial/JTAG resets the chip while RTS is asserted and DTR is not. Linux asserts both on open and
+    # pyserial then applies DTR before RTS, so dtr=rts=False passed through (DTR 0, RTS 1) and rebooted the node on
+    # every open. Open with DTR held and RTS released -> (1, 0), then release DTR -> (0, 0): never the reset state.
+    s.dtr, s.rts = True, False
     s.open()
+    s.dtr = False
     with s:
+        # Opening no longer reboots the node, so it kept streaming while nobody read: drop the stale backlog
+        # (old timestamps + a seq gap) so every capture/recording starts on live frames.
+        t_end = time.monotonic() + SERIAL_FLUSH_S
+        while time.monotonic() < t_end:
+            s.read(65536)
+        s.reset_input_buffer()
         while True:
             yield s.read(min(65536, max(1, s.in_waiting)))  # b"" on timeout so callers can time out
 

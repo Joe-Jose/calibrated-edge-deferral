@@ -11,7 +11,18 @@ from sentinel.rig import frame as fr
 from sentinel.rig import sources
 from sentinel.rig.synth import SynthNode
 
-STATUS_OK = {"boot_id": 3, "ch": {"adxl345": {"init": "ESP_OK"}, "acs712": {"init": "ESP_OK"}}}
+STATUS_OK = {"boot_id": 3, "ch": {"adxl345": {"init": "ESP_OK"}, "acs712": {"init": "ESP_OK"},
+                                  "inmp441": {"init": "ESP_OK"}}}
+
+
+def mic_frames(x, fs=16000, n=256):
+    """Encodes int16 mic samples as firmware-shaped INMP441 frames and parses them back."""
+    p, out = fr.FrameParser(), []
+    for k in range(len(x) // n):
+        raw = fr.encode_samples(fr.CH_INMP441, x[k * n:(k + 1) * n], boot_id=1, seq=k,
+                                t0_us=round(k * n * 1e6 / fs), fs_mhz=fs * 1000)
+        out += [f for f, _ in p.feed(raw)]
+    return out
 
 
 def cap(node, seconds=5.0, drop_adxl_seq=None):
@@ -37,6 +48,29 @@ def test_motor_off_bench_passes_and_zero_is_exact():
     a = config.load()["acs712"]
     assert acs["zero_sensor_mv"] == pytest.approx(a["vcc_zero_mv"], abs=1.0)
     assert 15 < acs["noise_ma_rms"] < 40                          # synthetic PWM spur + noise
+    mic = cb.check_inmp441(c["frames"][fr.CH_INMP441], STATUS_OK)
+    assert cb.passed(mic), mic["checks"]
+    assert mic["clip_frac"] == 0 and mic["rms_lsb"] > 100
+
+
+def test_inmp441_unwired_stuck_clipped_and_bad_rate_fail():
+    def bad(x, fs=16000):
+        r = cb.check_inmp441(mic_frames(np.asarray(x, dtype=np.int16), fs=fs), STATUS_OK)
+        return {k for k, ok, _ in r["checks"] if not ok}, r
+
+    rng = np.random.default_rng(0)
+    quiet = np.rint(300 * rng.standard_normal(16000 * 2))
+    assert bad(quiet)[0] == set()
+    failed, r = bad(np.zeros(16000 * 2))
+    assert failed == {"signal"} and "all zero" in r["checks"][2][2]
+    failed, r = bad(np.full(16000 * 2, -1))
+    assert failed == {"signal"} and "stuck at -1" in r["checks"][2][2]
+    clipped = quiet.copy()
+    clipped[::100] = 32767                                        # 1 % of samples at full scale
+    assert bad(clipped)[0] == {"clip"}
+    assert bad(quiet, fs=8000)[0] == {"fs"}                       # wrong clock: measured fs vs nominal 16 kHz
+    r = cb.check_inmp441([], {"ch": {"inmp441": {"init": "ESP_ERR_TIMEOUT"}}})
+    assert not cb.passed(r) and "ESP_ERR_TIMEOUT" in r["checks"][0][2]
 
 
 def test_overrun_seq_gap_and_init_failure_fail_the_link():
@@ -70,5 +104,8 @@ def test_cal_roundtrip_and_offset_used_by_conversion(tmp_path):
 def test_cli_synth_dry_run(capsys, tmp_path):
     rc = cb.main(["--synth", "--seconds", "2", "--cal-out", str(tmp_path / "c.json")])
     out = capsys.readouterr().out
-    assert rc == 0 and "OVERALL PASS" in out and "not saved" in out
+    assert rc == 0 and "OVERALL PASS" in out and "not saved" in out and "INMP441: PASS" in out
     assert not (tmp_path / "c.json").exists()
+    rc = cb.main(["--synth", "--seconds", "2", "--only", "inmp441", "--cal-out", str(tmp_path / "c.json")])
+    out = capsys.readouterr().out
+    assert rc == 0 and "INMP441: PASS" in out and "ADXL345" not in out and "ACS712" not in out

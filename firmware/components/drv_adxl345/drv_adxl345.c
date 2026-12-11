@@ -22,10 +22,13 @@
 
 static spi_device_handle_t s_dev;
 static TaskHandle_t s_notify;
+static volatile uint32_t s_int1;
+static int s_int1_pin = -1;
 
 static void IRAM_ATTR int1_isr(void* arg) {
   BaseType_t hp = pdFALSE;
-  if (s_notify) vTaskNotifyGiveFromISR(s_notify, &hp);
+  s_int1++;
+  if (s_notify) xTaskNotifyFromISR(s_notify, DRV_ADXL345_NOTIFY_INT1, eSetBits, &hp);
   if (hp) portYIELD_FROM_ISR();
 }
 
@@ -54,6 +57,10 @@ esp_err_t drv_adxl345_init(const drv_adxl345_cfg_t* c, TaskHandle_t notify_task,
   const spi_device_interface_config_t dev = {.mode = 3, .clock_speed_hz = c->clk_hz, .spics_io_num = c->cs,
                                              .queue_size = 1, .cs_ena_posttrans = 1};
   if ((e = spi_bus_add_device(c->host, &dev, &s_dev)) != ESP_OK) return e;
+  // Weakest pad drive (~5 mA) on the lines we drive: slower edges couple less into ADC1 (ACS712) and INT1.
+  gpio_set_drive_capability(c->sclk, GPIO_DRIVE_CAP_0);
+  gpio_set_drive_capability(c->mosi, GPIO_DRIVE_CAP_0);
+  gpio_set_drive_capability(c->cs, GPIO_DRIVE_CAP_0);
 
   const int id = rd(R_DEVID);
   if (devid_out) *devid_out = (uint8_t)(id < 0 ? 0 : id);
@@ -70,9 +77,11 @@ esp_err_t drv_adxl345_init(const drv_adxl345_cfg_t* c, TaskHandle_t notify_task,
 
   s_notify = notify_task;
   if (c->int1 >= 0) {
+    // Pull-down: a loose INT1 wire reads 0 (no edges) instead of floating into an edge storm.
     const gpio_config_t io = {.pin_bit_mask = 1ULL << c->int1, .mode = GPIO_MODE_INPUT,
-                              .intr_type = GPIO_INTR_POSEDGE};
+                              .pull_down_en = GPIO_PULLDOWN_ENABLE, .intr_type = GPIO_INTR_POSEDGE};
     gpio_config(&io);
+    s_int1_pin = c->int1;
     gpio_install_isr_service(0);  // ESP_ERR_INVALID_STATE if already installed: fine
     gpio_isr_handler_add(c->int1, int1_isr, NULL);
   }
@@ -92,6 +101,16 @@ esp_err_t drv_adxl345_read_xyz(int16_t xyz[3]) {
   for (int a = 0; a < 3; ++a) xyz[a] = (int16_t)(rx[1 + 2 * a] | (rx[2 + 2 * a] << 8));
   esp_rom_delay_us(5);  // datasheet: >= 5 us between FIFO pops
   return e;
+}
+
+uint32_t drv_adxl345_int1_count(void) { return s_int1; }
+
+int drv_adxl345_int1_level(void) { return s_int1_pin < 0 ? -1 : gpio_get_level(s_int1_pin); }
+
+void drv_adxl345_int1_enable(bool en) {
+  if (s_int1_pin < 0) return;
+  if (en) gpio_intr_enable(s_int1_pin);
+  else gpio_intr_disable(s_int1_pin);
 }
 
 bool drv_adxl345_overrun(void) {

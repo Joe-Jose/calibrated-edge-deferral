@@ -1,15 +1,17 @@
 """Hardware bring-up and calibration for the recording-mode node (firmware build_stream).
 
     python -m sentinel.calibrate --port COM7                # board still, motor OFF
-    python -m sentinel.calibrate --port COM7 --only adxl    # ADXL345 check only
+    python -m sentinel.calibrate --port COM7 --only adxl    # one sensor only: adxl | acs712 | inmp441
     python -m sentinel.calibrate --synth                    # dry run on the synthetic node
 
 One capture of --seconds (default 5) of device time, after a short warm-up:
 - ADXL345: SPI link (status init, 0 seq gaps, 0 FIFO overruns), measured fs ~3200 Hz, ~1 g gravity on Z,
   per-axis RMS noise floor.
 - ACS712: motor-off zero offset (mV at the ADC pin and sensor-side) and noise floor; saved to
-  data/rig/cal_acs712.json only if every ACS712 check passes (or --force). record.py / viewer.py load it.
-- INMP441: not used here; its frames are counted and ignored (an unwired I2S input reads zeros).
+  data/rig/cal_acs712.json only if every ACS712 check passes (or --force), whatever the other sensors do.
+  record.py / viewer.py load it.
+- INMP441: I2S link (status init, 0 seq gaps, 0 overruns), measured fs ~16 kHz, a signal that varies (constant =
+  unwired SD, L/R or slot fault; all zero is the usual unwired case) and is not clipped at int16 full scale.
 
 Limits are in sentinel.yaml `bringup:`. Exit code 0 iff every check that ran passed.
 """
@@ -136,6 +138,25 @@ def check_acs712(frames: list[fr.Frame], status: dict | None, cfg: dict | None =
     return res
 
 
+def check_inmp441(frames: list[fr.Frame], status: dict | None, cfg: dict | None = None) -> dict:
+    cfg = cfg or config.load()
+    b = cfg["bringup"]
+    checks, tr = _link_checks(frames, status, "inmp441", cfg["inmp441"]["fs_hz"], b)
+    res = {"checks": checks, "track": tr}
+    if not frames:
+        return res
+    x = np.concatenate([f.samples()[:, 0] for f in frames]).astype(np.int32)
+    rms, clip = float(x.std()), float(np.mean((x <= -32768) | (x >= 32767)))
+    why = "" if rms > 0 else (" (all zero: SD/L-R not wired?)" if not x.any() else f" (stuck at {x[0]}: SD or L/R fault?)")
+    checks += [
+        ("signal", rms > 0, f"RMS {rms:.1f} LSB, mean {x.mean():+.1f}, min {x.min()}, max {x.max()}{why}"),
+        ("clip", clip <= b["mic_clip_max_frac"],
+         f"{clip:.3%} of samples at int16 full scale (max {b['mic_clip_max_frac']:.1%})"),
+    ]
+    res.update(rms_lsb=rms, clip_frac=clip, n=len(x))
+    return res
+
+
 def passed(res: dict) -> bool:
     return all(ok for _, ok, _ in res["checks"])
 
@@ -163,7 +184,7 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--port", help="native USB port of the S3 (the board's 'USB' connector), e.g. COM7")
     g.add_argument("--synth", action="store_true", help="dry run on the synthetic node, motor off (no save)")
     ap.add_argument("--seconds", type=float, default=5.0)
-    ap.add_argument("--only", choices=("adxl", "acs712"))
+    ap.add_argument("--only", choices=("adxl", "acs712", "inmp441"))
     ap.add_argument("--cal-out", default=str(calmod.CAL_ACS712))
     ap.add_argument("--force", action="store_true", help="save the ACS712 zero even if a check failed")
     a = ap.parse_args(argv)
@@ -183,11 +204,12 @@ def main(argv: list[str] | None = None) -> int:
     st = cap["status"]
     if st:
         print(f"node: fw {st.get('fw')}, boot_id {st.get('boot_id')}, pins {st.get('pins')}")
+        if "adxl_int1" in st:  # info only: the firmware drains on a 5 ms timer whenever INT1 is not live
+            mode = st.get("adxl_int1_mode", "?")
+            why = {"dead": " (no edges: INT1 wire loose/unwired; timer drains)",
+                   "storm": f" (edge storm, {st.get('adxl_int1_storms', '?')}x: INT1 ignored, timer drains)"}
+            print(f"adxl345 INT1: mode {mode}, {st['adxl_int1']} edges since boot{why.get(mode, '')}")
     print(f"parser: {cap['parser']}")
-    mic = cap["frames"].get(fr.CH_INMP441, [])
-    if mic:
-        zeros = all(not f.samples().any() for f in mic)
-        print(f"inmp441: {len(mic)} frames ignored{' (all zero: not wired)' if zeros else ''}")
 
     ok = True
     if a.only in (None, "adxl"):
@@ -206,6 +228,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  saved {p}{'  (FORCED despite failed checks)' if not passed(r) else ''}")
             else:
                 print("  calibration NOT saved (fix the failed check, or --force)")
+    if a.only in (None, "inmp441"):
+        r = check_inmp441(cap["frames"].get(fr.CH_INMP441, []), st)
+        print_result("INMP441", r)
+        ok &= passed(r)
     print(f"\nOVERALL {'PASS' if ok else 'FAIL'}")
     return 0 if ok else 1
 

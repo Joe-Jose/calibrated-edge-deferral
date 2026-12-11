@@ -46,3 +46,4 @@ bringup:                        # bench sanity limits for python -m sentinel.cal
   acs_off_noise_max_a: 0.10     # RMS above this: motor running or a floating input; zero not saved
   acs_pin_min_mv: 200.0         # pin mean outside [min, max] = railed / unwired
   acs_pin_max_mv: 3000.0
+  mic_clip_max_frac: 0.001      # INMP441 samples at int16 full scale (~120 dB SPL); a quiet bench never gets there
