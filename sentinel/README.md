@@ -39,7 +39,8 @@ ADXL345 |g| 0.85-1.15 g within 15 deg of Z, per-axis RMS noise; ACS712 pin mean 
 nominal, motor-off noise below 100 mA. The ACS712 zero is written to `data/rig/cal_acs712.json` only if every
 ACS712 check passes (`--force` overrides). `record.py` and `viewer.py` load it automatically (`--cal` to choose another
 file), and the recorder copies it into each session directory. Redo it after any change to the ACS712 supply,
-divider or wiring. The INMP441 channel is ignored (an unwired I2S input streams zeros).
+divider or wiring. INMP441: the signal varies (an unwired I2S input streams zeros and fails) and at most 0.1% of
+samples clip. Until the mic is wired, run `--only adxl` and `--only acs712`.
 
 ## With the node (recording-mode firmware, `firmware/README.md`)
 
@@ -49,7 +50,8 @@ python -m sentinel.rig.record --session <id> --port COM7 --view     # native USB
 ```
 
 `record_summary.json` reports, per channel, frames, `seq_gaps` (frames lost in transit), `gap_flags` (device-side
-FIFO/DMA overruns) and `fs_measured` from device timestamps. Gate G-M1 needs 0 / 0 over 30 min.
+FIFO/DMA overruns), `reboots` (node restarts; seq restarts too, so `seq_gaps` cannot show them) and `fs_measured`
+from device timestamps. Gate G-M1 needs 0 / 0 / 0 over 30 min.
 
 ## MQTT (optional for M1; the node's Wi-Fi uplink is M3)
 

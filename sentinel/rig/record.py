@@ -8,8 +8,8 @@ The session must exist first (python -m sentinel.rig.session --new --label dev|r
     python -m sentinel.rig.viewer --replay data/rig/<id>/stream.bin         # look at a recording
 
 stream.bin holds the CRC-valid wire frames verbatim, so a replay feeds exactly the bytes the node sent.
-The summary reports per-channel frames, seq gaps, device-flagged gaps and the fs measured from device
-timestamps (gate G-M1: 0 dropped frames over 30 min).
+The summary reports per-channel frames, seq gaps, device-flagged gaps, node reboots and the fs measured from
+device timestamps (gate G-M1: 0 dropped frames over 30 min, so all three counts must be 0).
 """
 from __future__ import annotations
 
@@ -146,7 +146,7 @@ def main() -> None:
                 if time.monotonic() - last >= 5:
                     last = time.monotonic()
                     ch = rec.summary(parser)["channels"]
-                    print(" | ".join(f"{k} {v['frames']}f gaps {v['seq_gaps']}+{v['gap_flags']}" for k, v in ch.items()),
+                    print(" | ".join(f"{k} {v['frames']}f gaps {v['seq_gaps']}+{v['gap_flags']} reboots {v['reboots']}" for k, v in ch.items()),
                           file=sys.stderr)
                 return stop()
             pump(chunks, on_frame, parser, stop_and_report)

@@ -63,3 +63,14 @@ def test_parser_rejects_oversize_and_bad_lengths():
     good = fr.encode(fr.CH_STATUS, 0, 0, 1, 0, 0, 0, b'{"a":1}')
     out = fr.FrameParser().feed(hdr + b"\x00" * 11 + good)
     assert len(out) == 1 and out[0][0].status() == {"a": 1}
+
+
+def test_track_counts_node_reboots():
+    """seq restarts at 0 after a reboot, so seq gaps cannot see it: the lost data must show up as a reboot."""
+    t = fr.ChannelTrack()
+    for boot, seq in ((1, 0), (1, 1), (2, 0), (2, 1)):
+        (f, _), = fr.FrameParser().feed(fr.encode_samples(fr.CH_ACS712, np.zeros(4), boot_id=boot, seq=seq,
+                                                          t0_us=seq, fs_mhz=10**7))
+        t.add(f)
+    s = t.summary()
+    assert s["seq_gaps"] == 0 and s["reboots"] == 1

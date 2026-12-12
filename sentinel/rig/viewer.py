@@ -166,12 +166,16 @@ class Viewer:
         from matplotlib.animation import FuncAnimation
 
         stop = threading.Event()
-        threading.Thread(target=lambda: pump_fn(stop.is_set), daemon=True).start()
-        fig = self.setup()
-        self._anim = FuncAnimation(fig, self.render, interval=250, cache_frame_data=False)
-        fig.tight_layout()
-        plt.show()
-        stop.set()
+        pump = threading.Thread(target=lambda: pump_fn(stop.is_set), daemon=True)
+        pump.start()
+        try:
+            fig = self.setup()
+            self._anim = FuncAnimation(fig, self.render, interval=250, cache_frame_data=False)
+            fig.tight_layout()
+            plt.show()
+        finally:  # also on Ctrl+C: the caller closes stream.bin next, so the pump must be done writing
+            stop.set()
+            pump.join(timeout=5)
 
 
 def main() -> None:

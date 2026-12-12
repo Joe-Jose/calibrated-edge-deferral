@@ -82,3 +82,27 @@ def test_viewer_renders_headless(tmp_path):
     v.render()
     fig.savefig(tmp_path / "viewer.png")
     assert "VALID" in v.ax_rpm.get_title() and len(v.ax[1, 1].lines) == 4  # spectrum + 3 harmonic markers
+
+
+def test_viewer_waits_for_the_pump_before_returning(monkeypatch):
+    """record --view closes stream.bin right after run_with_pump: the pump thread must have finished writing."""
+    import time
+
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    from sentinel.rig.viewer import Viewer
+
+    monkeypatch.setattr(plt, "show", lambda: None)  # window closed at once
+    done = []
+
+    def pump_fn(stopped):
+        while not stopped():
+            time.sleep(0.01)
+        time.sleep(0.2)  # still handling the last chunk
+        done.append(True)
+
+    Viewer().run_with_pump(pump_fn)
+    assert done

@@ -166,6 +166,7 @@ class ChannelTrack:
     samples: int = 0
     seq_gaps: int = 0          # frames missing according to seq
     gap_flags: int = 0         # frames the device flagged with FLAG_GAP
+    reboots: int = 0           # boot_id changes: data was lost, but seq restarts so seq_gaps cannot count it
     first_t0_us: int | None = None
     last_t0_us: int | None = None
     fs_nominal: float = 0.0
@@ -174,8 +175,11 @@ class ChannelTrack:
     _last_n: int = field(default=0, repr=False)
 
     def add(self, f: Frame) -> None:
-        if self._last_seq is not None and self._last_boot == f.boot_id:
-            self.seq_gaps += (f.seq - self._last_seq - 1) & 0xFFFFFFFF
+        if self._last_seq is not None:
+            if self._last_boot == f.boot_id:
+                self.seq_gaps += (f.seq - self._last_seq - 1) & 0xFFFFFFFF
+            else:
+                self.reboots += 1
         self._last_seq, self._last_boot = f.seq, f.boot_id
         self.frames += 1
         self.gap_flags += bool(f.flags & FLAG_GAP)
@@ -189,7 +193,7 @@ class ChannelTrack:
 
     def summary(self) -> dict:
         d = {"frames": self.frames, "samples": self.samples, "seq_gaps": self.seq_gaps, "gap_flags": self.gap_flags,
-             "fs_nominal": self.fs_nominal}
+             "reboots": self.reboots, "fs_nominal": self.fs_nominal}
         # fs estimate from device timestamps: samples before the last frame / time span (plan §4.1 step 6).
         if self.first_t0_us is not None and self.last_t0_us and self.last_t0_us > self.first_t0_us and self.frames > 1:
             span_s = (self.last_t0_us - self.first_t0_us) * 1e-6

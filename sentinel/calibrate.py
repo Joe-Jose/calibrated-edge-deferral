@@ -83,8 +83,10 @@ def _link_checks(frames, status, name, fs_nom, b) -> tuple[list, dict]:
     ok_init, init_msg = _init_ok(status, name)
     fs = tr.get("fs_measured", 0.0)
     checks = [
-        ("link", ok_init and tr["frames"] > 0 and tr["seq_gaps"] == 0 and tr["gap_flags"] == 0,
-         f"{init_msg}, {tr['frames']} frames, seq gaps {tr['seq_gaps']}, device overruns {tr['gap_flags']}"),
+        ("link", ok_init and tr["frames"] > 0 and tr["seq_gaps"] == 0 and tr["gap_flags"] == 0
+         and tr["reboots"] == 0,
+         f"{init_msg}, {tr['frames']} frames, seq gaps {tr['seq_gaps']}, device overruns {tr['gap_flags']}, "
+         f"reboots {tr['reboots']}"),
         ("fs", abs(fs / fs_nom - 1) <= b["fs_tol"], f"{fs:.1f} Hz measured (nominal {fs_nom:g}, tol {b['fs_tol']:.0%})"),
     ]
     return checks, tr

@@ -1,3 +1,6 @@
+import sys
+import types
+
 import serial
 
 from sentinel.rig import sources
@@ -67,3 +70,27 @@ def test_serial_open_never_passes_through_the_s3_reset_state(monkeypatch):
     states = made[0].states
     assert (False, True) not in states, states           # DTR deasserted + RTS asserted = chip reset
     assert states[-1] == (False, False)                   # both lines released while streaming
+
+
+def test_mqtt_source_yields_empty_chunks_when_idle(monkeypatch):
+    """Like serial_source: a silent broker must not block the caller's stop / --seconds check."""
+    class Client:
+        def __init__(self, *a):
+            pass
+
+        def connect(self, *a):
+            pass
+
+        loop_start = loop_stop = connect
+
+    client = types.ModuleType("paho.mqtt.client")
+    client.Client, client.CallbackAPIVersion = Client, types.SimpleNamespace(VERSION2=2)
+    mqtt = types.ModuleType("paho.mqtt")
+    mqtt.client = client
+    paho = types.ModuleType("paho")
+    paho.mqtt = mqtt
+    for name, mod in (("paho", paho), ("paho.mqtt", mqtt), ("paho.mqtt.client", client)):
+        monkeypatch.setitem(sys.modules, name, mod)
+    src = sources.mqtt_source("localhost")
+    assert next(src) == b""
+    src.close()

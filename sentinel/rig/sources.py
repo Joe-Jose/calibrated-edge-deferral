@@ -79,6 +79,6 @@ def mqtt_source(host: str, port: int = 1883, topic: str = "sentinel/+/raw",
             try:
                 yield q.get(timeout=0.5)
             except queue.Empty:
-                continue
+                yield b""  # as serial_source on timeout, so callers can time out
     finally:
         cli.loop_stop()
